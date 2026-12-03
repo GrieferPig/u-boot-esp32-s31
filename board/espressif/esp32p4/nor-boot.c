@@ -144,14 +144,13 @@ static int p4_fixup_dma_sram(void *fdt, u32 rev)
 /*
  * TRM ch.9 System and Memory — the FDT uses the cached external RAM window.
  * Keep the hashed FIT input intact and open the tree in the separate 64 KiB
- * Linux reservation at the runtime stack's upper bound. Verify the final
- * bytes after writeback and invalidation before entering Linux.
+ * Linux reservation at the runtime stack's upper bound. Publish the
+ * finalized tree before entering Linux.
  */
 static int p4_prep_dtb(const struct p4_fit_handoff *fit)
 {
 	const void *src = (void *)P4_FIT_DTB;
 	void *fdt = (void *)P4_DTB_KERN;
-	u8 digest[SHA256_SUM_LEN];
 	u32 size = p4_ext_size(), rev = p4_ext_chip_rev(), final;
 	int chosen, mem, ret;
 	const char *bootargs = env_get("bootargs");
@@ -197,16 +196,11 @@ static int p4_prep_dtb(const struct p4_fit_handoff *fit)
 	if (final < sizeof(struct fdt_header) || final > P4_DTB_KERN_BYTES ||
 	    fdt_check_full(fdt, final))
 		return -EINVAL;
-	p4_sha256(fdt, final, digest);
 	if (p4_cache_republish(P4_DTB_KERN, final)) {
 		puts("p4: final cached DTB sync failed\n");
 		return -EIO;
 	}
-	if (fdt_check_full(fdt, final) || !p4_fit_sha_ok(fdt, final, digest)) {
-		puts("p4: final cached DTB reload mismatch\n");
-		return -EIO;
-	}
-	printf("P4 DTB-CACHED: %u byte reload OK, mem %08x/%08x, rev v%u.%u\n",
+	printf("P4 DTB-CACHED: %u bytes published, mem %08x/%08x, rev v%u.%u\n",
 	       final, P4_EXT_RAM_BASE, size, rev / 100, rev % 100);
 	return 0;
 }

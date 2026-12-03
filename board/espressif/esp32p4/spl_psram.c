@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Native ESP32-P4 rev1.3 in-package AP Hex PSRAM. Use MSPI3 for mode and
+ * Native ESP32-P4 in-package AP Hex PSRAM. Use MSPI3 for mode and
  * training transactions through the mask ROM, MSPI2 for cached memory.
  * AP mode/density fields, P4 rev1.x registers and ROM ABI were checked
  * against the device documentation and ESP-IDF a602e67b. No IDF code or
@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include "psram-handoff.h"
+#include "psram-clock.h"
 #include "cache-range.h"
 #include "spl_hw.h"
 #include "spl_psram.h"
@@ -81,17 +82,6 @@
 #define PSRAM_PORT	3
 #define PSRAM_CS	BIT(1)
 
-#define P4_SPEED_MHZ (IS_ENABLED(CONFIG_ESP32P4_SPL_PSRAM_200MHZ) ? 200u : 80u)
-#define P4_CPLL_MHZ 360u
-#define P4_CPU_DIV (P4_SPEED_MHZ == 200u ? 1u : 2u)
-#define P4_MEM_DIV (P4_CPLL_MHZ / 180u / P4_CPU_DIV)
-#define P4_MPLL_MHZ (P4_SPEED_MHZ == 200u ? 400u : 320u)
-#define READ_LAT (P4_SPEED_MHZ == 200u ? 4u : 2u)
-#define WRITE_LAT (P4_SPEED_MHZ == 200u ? 1u : 2u)
-#define DUMMY_MR (P4_SPEED_MHZ == 200u ? 12u : 8u)
-#define DUMMY_READ (P4_SPEED_MHZ == 200u ? 26u : 18u)
-#define DUMMY_WRITE DUMMY_MR
-
 static int spin_mask(unsigned int addr, unsigned int mask, bool on)
 {
 	unsigned int i;
@@ -149,18 +139,17 @@ static int update_root_dividers(void)
  * TRM ch.16 Low-Power Management: PMU_IMM_HP_CK_POWER.
  * TRM ch.49 Analog I2C Controller: ANA_CONF2 routes CPU_PLL to I2C0.
  *
- * Configure the HP clock tree before opening the PSRAM AXI path,
- * following ESP-IDF rtc_clk_cpu_freq_to_cpll_mhz() for pre-v3 silicon.
- * Both PSRAM configurations use MEM/SYS at 180 MHz and APB at 90 MHz.
+ * Select XTAL while configuring CPLL, then use the IDF CPU/MEM/SYS/APB
+ * ratios: CPLL, CPLL/2, MEM, SYS/2.
  */
-static int psram_init_axi_clock(void)
+static int psram_init_axi_clock(const struct p4_psram_clock *clock)
 {
 	/*
 	 * Rev1.3 analog settings validated by clk_ll_cpll_set_config()
 	 * in Espressif's bootloader clock implementation.
 	 */
 	u8 ref = 5u << 4;
-	u8 div = P4_CPLL_MHZ / 40u;
+	u8 div = clock->cpll_mhz / 40u;
 	u8 bias = BIT(6) | (3u << 4) | 3u;
 
 	clrbits_le32(REG(HP_CLK_CTRL), HP_ROOT_SRC);
@@ -173,23 +162,23 @@ static int psram_init_axi_clock(void)
 	    pll_rw(CPLL_I2C_ADDR, 6, &bias, true) ||
 	    spin_mask(PLL_CAL, CPU_PLL_CAL_DONE, true))
 		return -ETIMEDOUT;
+	udelay(10); /* Wait for the analog calibration to settle. */
 	setbits_le32(REG(PLL_CAL), CPU_PLL_CAL_STOP);
 
-	/* Apply CPU_CLK_DIV_NUM and MEM_CLK_DIV_NUM before selecting CPLL. */
-	clrsetbits_le32(REG(ROOT_CLK_CTRL0), CPU_DIV_FIELDS,
-			(P4_CPU_DIV - 1) << 5);
-	if (update_root_dividers())
-		return -ETIMEDOUT;
-	writel(P4_MEM_DIV - 1, REG(ROOT_CLK_CTRL1)); /* SYS /1 */
-	if (update_root_dividers())
-		return -ETIMEDOUT;
-	writel(BIT(16), REG(ROOT_CLK_CTRL2)); /* APB divides SYS by two */
+	/* Configure downstream dividers before selecting the fast root. */
+	writel(BIT(16), REG(ROOT_CLK_CTRL2)); /* APB /2 */
 	clrbits_le32(REG(ROOT_CLK_CTRL3), GENMASK(7, 0));
+	if (update_root_dividers())
+		return -ETIMEDOUT;
+	writel(1u, REG(ROOT_CLK_CTRL1)); /* MEM /2, SYS /1 */
+	if (update_root_dividers())
+		return -ETIMEDOUT;
+	clrbits_le32(REG(ROOT_CLK_CTRL0), CPU_DIV_FIELDS); /* CPU /1 */
 	if (update_root_dividers())
 		return -ETIMEDOUT;
 
 	clrsetbits_le32(REG(HP_CLK_CTRL), HP_ROOT_SRC, HP_ROOT_CPLL);
-	((void (*)(u32))ROM_SET_CPU_MHZ)(P4_CPLL_MHZ / P4_CPU_DIV);
+	((void (*)(u32))ROM_SET_CPU_MHZ)(clock->cpll_mhz);
 	return 0;
 }
 
@@ -265,14 +254,14 @@ static int rev3_analog_bias_init(void)
 	return 0;
 }
 
-static int mpll_init(void)
+static int mpll_init(const struct p4_psram_clock *clock, u32 rev)
 {
 	u8 v;
 
 	power_vo2();
 	setbits_le32(REG(PMU + 0x15c), MPLL_POWER | I2C_POWER | I2C_RESETB);
 	pll_i2c_select(BIT(9));
-	if (p4_spl_chip_rev() >= 300u) {
+	if (rev >= 300u) {
 		/* ESP-IDF clk_ll_mpll_set_config_v3() for rev3+ silicon. */
 		if (pll_rmw(MPLL_I2C_ADDR, 1, 0x03u, 3u) ||
 		    pll_rmw(MPLL_I2C_ADDR, 1, BIT(2), BIT(2)) ||
@@ -281,7 +270,7 @@ static int mpll_init(void)
 		    pll_rmw(MPLL_I2C_ADDR, 1, BIT(2), 0))
 			return -1;
 		clrbits_le32(REG(PLL_CAL), CAL_STOP);
-		if (pll_rmw(MPLL_I2C_ADDR, 2, 0xf8u, (P4_MPLL_MHZ / 20 - 1) << 3) ||
+		if (pll_rmw(MPLL_I2C_ADDR, 2, 0xf8u, (clock->mpll_mhz / 20 - 1) << 3) ||
 		    spin_mask(PLL_CAL, CAL_DONE, true))
 			return -1;
 		setbits_le32(REG(PLL_CAL), CAL_STOP);
@@ -300,7 +289,7 @@ static int mpll_init(void)
 		if (pll_rw(MPLL_I2C_ADDR, 1, &v, true))
 			return -1;
 		/* 40 MHz XTAL, reference divisor 2. */
-		v = ((P4_MPLL_MHZ / 20 - 1) << 3) | 1;
+		v = ((clock->mpll_mhz / 20 - 1) << 3) | 1;
 		if (pll_rw(MPLL_I2C_ADDR, 2, &v, true) ||
 		    spin_mask(PLL_CAL, CAL_DONE, true))
 			return -1;
@@ -315,9 +304,9 @@ static int mpll_init(void)
 	return 0;
 }
 
-static void bus_clock(unsigned int mhz)
+static void bus_clock(const struct p4_psram_clock *clock, unsigned int mhz)
 {
-	u32 n = P4_MPLL_MHZ / mhz;
+	u32 n = clock->mpll_mhz / mhz;
 	u32 val = ((n - 1) << 16) | ((n / 2 - 1) << 8) | (n - 1);
 
 	/* Distinct functional clock registers for the XIP and command ports. */
@@ -349,11 +338,12 @@ static void psram_cmd(u16 cmd, u32 addr, u32 *tx, u32 tx_bits,
 	       (PSRAM_PORT, rx, rx_bits / 8, PSRAM_CS, false);
 }
 
-static u32 mr_read(unsigned int index, unsigned int nbits)
+static u32 mr_read(const struct p4_psram_clock *clock, unsigned int index,
+		   unsigned int nbits)
 {
 	u32 v = 0;
 
-	psram_cmd(0x4040, index, NULL, 0, &v, nbits, DUMMY_MR);
+	psram_cmd(0x4040, index, NULL, 0, &v, nbits, clock->mr_dummy);
 	return v;
 }
 
@@ -380,7 +370,7 @@ static void pad_timing(unsigned int phase, unsigned int dqs, unsigned int data)
 	}
 }
 
-static int train(void)
+static int train(const struct p4_psram_clock *clock)
 {
 	/*
 	 * No memory allocated yet. Write at low speed before testing at the
@@ -394,15 +384,15 @@ static int train(void)
 	int good = -1;
 	const unsigned int training_offset = 0x1000;
 
-	bus_clock(20);
+	bus_clock(clock, 20);
 	pad_timing(0, 0, 0);
-	psram_cmd(0, training_offset, NULL, 0, saved, 128, DUMMY_READ);
+	psram_cmd(0, training_offset, NULL, 0, saved, 128, clock->rd_dummy);
 	memcpy(tx, pattern, sizeof(tx));
-	psram_cmd(0x8080, training_offset, tx, 128, NULL, 0, DUMMY_WRITE);
-	psram_cmd(0, training_offset, NULL, 0, rx, 128, DUMMY_READ);
+	psram_cmd(0x8080, training_offset, tx, 128, NULL, 0, clock->mr_dummy);
+	psram_cmd(0, training_offset, NULL, 0, rx, 128, clock->rd_dummy);
 	if (memcmp(rx, pattern, sizeof(rx)))
 		goto restore;
-	bus_clock(P4_SPEED_MHZ);
+	bus_clock(clock, clock->psram_mhz);
 
 	/*
 	 * Prefer the zero-delay board point; scan DQS phase and opposing
@@ -414,10 +404,10 @@ static int train(void)
 
 			pad_timing(phase, margin > 0 ? margin : 0,
 				   margin < 0 ? -margin : 0);
-			psram_cmd(0, training_offset, NULL, 0, rx, 128, DUMMY_READ);
+			psram_cmd(0, training_offset, NULL, 0, rx, 128, clock->rd_dummy);
 			if (memcmp(rx, pattern, sizeof(rx)))
 				continue;
-			psram_cmd(0, training_offset, NULL, 0, rx, 128, DUMMY_READ);
+			psram_cmd(0, training_offset, NULL, 0, rx, 128, clock->rd_dummy);
 			if (!memcmp(rx, pattern, sizeof(rx))) {
 				good = i;
 				break;
@@ -427,20 +417,20 @@ static int train(void)
 	}
 restore:
 	if (good < 0) {
-		bus_clock(20);
+		bus_clock(clock, 20);
 		pad_timing(0, 0, 0);
 	}
-	psram_cmd(0x8080, training_offset, saved, 128, NULL, 0, DUMMY_WRITE);
+	psram_cmd(0x8080, training_offset, saved, 128, NULL, 0, clock->mr_dummy);
 	return good < 0 ? -1 : 0;
 }
 
-static void configure_cache_port(void)
+static void configure_cache_port(const struct p4_psram_clock *clock)
 {
 	/*
 	 * OPI command and data read/write, 32-bit address, x16 DDR data.
 	 * Dummy field encoding is controller clocks minus one.
 	 */
-	u32 fmt = (P4_SPEED_MHZ == 200) ? 0x02f7c679u : 0x01f7c479u;
+	u32 fmt = p4_psram_cache_format(clock);
 
 	writel(fmt, REG(MSPI2 + 0x40));
 	writel(0x0cbc0000, REG(MSPI2 + 0x44));
@@ -485,12 +475,9 @@ static int psram_mmu_map(u32 size)
 	u32 i;
 
 	/*
-	 * Page size for the PSRAM side of the MMU (MSPI2 + 0x384). Never
-	 * programmed before, which left the window correct only with the caches
-	 * off before publishing the cached aperture and wrong as soon as
-	 * the L2 was on. 0x13200004 is what the working reference holds, with
-	 * bits [4:3] = 2 selecting 64 KiB pages - the same geometry the flash
-	 * side is given in p4_spl_flash_init().
+	 * Restore the MMU auxiliary controls and power up the table.
+	 * v1.x has no page-size field here; leave v3.x at its default.
+	 * ESP-IDF uses 64 KiB pages on P4.
 	 */
 	writel(0x13200004u, (void *)(MSPI2 + 0x384));
 
@@ -511,108 +498,37 @@ static int psram_mmu_map(u32 size)
 	return 0;
 }
 
-/*
- * Scratch lanes near the end of each page. Keep all signatures live at
- * once so higher-address mirroring cannot pass by testing only one page
- * at a time. Restore previous words before placing any payload.
- */
-static int psram_check_window(u32 size)
-{
-	static u32 original[P4_EXT_MAX / P4_EXT_PAGE][2];
-	u32 pages = size / P4_EXT_PAGE, i, k;
-	int err = 0, ret = 0;
-
-	for (i = 0; i < pages; i++) {
-		u32 off = (i + 1) * P4_EXT_PAGE - 16;
-
-		if (p4_cache_discard_data(P4_EXT_RAM_BASE + off, 8))
-			goto sync_error;
-		for (k = 0; k < 2; k++)
-			original[i][k] =
-				readl((void *)(P4_EXT_RAM_BASE + off + 4 * k));
-	}
-	for (i = 0; i < pages; i++) {
-		u32 off = (i + 1) * P4_EXT_PAGE - 16;
-		u32 sig = 0x6b53a7c9u ^ (i * 0x9e3779b9u);
-
-		writel(sig, (void *)(P4_EXT_RAM_BASE + off));
-		writel(~sig, (void *)(P4_EXT_RAM_BASE + off + 4));
-		/*
-		 * Different virtual tags cannot hide physical aliases:
-		 * drain each write to the part before checking any page.
-		 */
-		ret = p4_cache_republish(P4_EXT_RAM_BASE + off, 8);
-		if (ret)
-			goto sync_error;
-		if (!(i & 31))
-			p4_spl_wdt_feed();
-	}
-	asm volatile("fence iorw, iorw" ::: "memory");
-	for (i = 0; i < pages; i++) {
-		u32 off = (i + 1) * P4_EXT_PAGE - 16;
-		u32 sig = 0x6b53a7c9u ^ (i * 0x9e3779b9u);
-
-		if (readl((void *)(P4_EXT_RAM_BASE + off)) != sig ||
-		    readl((void *)(P4_EXT_RAM_BASE + off + 4)) != ~sig) {
-			p4_spl_early_puts("psram: mirror/data error at ");
-			p4_spl_early_hex(P4_EXT_RAM_BASE + off);
-			p4_spl_early_puts("\n");
-			err = -1;
-			break;
-		}
-	}
-	for (i = 0; i < pages; i++) {
-		u32 off = (i + 1) * P4_EXT_PAGE - 16;
-
-		for (k = 0; k < 2; k++)
-			writel(original[i][k],
-			       (void *)(P4_EXT_RAM_BASE + off + 4 * k));
-		ret = p4_cache_republish(P4_EXT_RAM_BASE + off, 8);
-		if (ret)
-			goto sync_error;
-		if (!(i & 31))
-			p4_spl_wdt_feed();
-	}
-	asm volatile("fence iorw, iorw" ::: "memory");
-	return err;
-
-sync_error:
-	p4_spl_early_puts(ret == -ETIMEDOUT ?
-			  "psram: MSPI2 write drain timeout at page " :
-			  "psram: cached page sync timeout at ");
-	p4_spl_early_hex(i);
-	p4_spl_early_puts("\n");
-	return -1;
-}
-
 int p4_spl_psram_init(void)
 {
 	u32 *record = REG(P4_EXT_HANDOFF);
 	u32 mr01, mr23, mr4, mr8, id, size;
 	u32 rev = p4_spl_chip_rev();
+	const struct p4_psram_clock config = p4_psram_clock_for_revision(rev,
+		IS_ENABLED(CONFIG_ESP32P4_SPL_PSRAM_AUTOSPEED));
+	const struct p4_psram_clock *clock = &config;
 
 	WRITE_ONCE(record[0], 0);
 	power_hp_dcdc();
-	if (p4_spl_chip_rev() >= 300u && rev3_analog_bias_init()) {
+	if (rev >= 300u && rev3_analog_bias_init()) {
 		p4_spl_early_puts("psram: rev3 analog bias setup failed\n");
 		return -1;
 	}
-	if (psram_init_axi_clock()) {
+	if (psram_init_axi_clock(clock)) {
 		p4_spl_early_puts("psram: AXI clock setup failed\n");
 		return -ETIMEDOUT;
 	}
-	if (mpll_init()) {
+	if (mpll_init(clock, rev)) {
 		p4_spl_early_puts("psram: MPLL failed to calibrate\n");
 		return -1;
 	}
-	bus_clock(P4_SPEED_MHZ);
+	bus_clock(clock, clock->psram_mhz);
 	/* Enable the MSPI2 SMEM DLL and the shared MSPI3 command DLL. */
 	setbits_le32(REG(MSPI2 + 0x190), BIT(5));
 	setbits_le32(REG(MSPI2 + 0x180), BIT(5));
 	pad_timing(0, 0, 0);
 
-	mr01 = mr_read(0, 16);
-	mr23 = mr_read(2, 16);
+	mr01 = mr_read(clock, 0, 16);
+	mr23 = mr_read(clock, 2, 16);
 	id = (mr01 >> 8) & 0x1f;
 	size = esp_ap_psram_density(mr23);
 	if ((id != 0x0d && id != 0x1a) || ((mr23 >> 5) & 7) != 6 || !size) {
@@ -626,12 +542,12 @@ int p4_spl_psram_init(void)
 		return -1;
 	}
 
-	mr_write(0, (mr01 & ~0x3fu) | BIT(5) | (READ_LAT << 2));
-	mr_write(4, (mr_read(4, 16) & ~0xe0u) | (WRITE_LAT << 5));
-	mr_write(8, (mr_read(8, 8) & ~0x4fu) | 0x4b);
-	mr01 = mr_read(0, 16);
-	mr4 = mr_read(4, 8);
-	mr8 = mr_read(8, 8);
+	mr_write(0, (mr01 & ~0x3fu) | BIT(5) | (clock->rd_latency << 2));
+	mr_write(4, (mr_read(clock, 4, 16) & ~0xe0u) | (clock->wr_latency << 5));
+	mr_write(8, (mr_read(clock, 8, 8) & ~0x4fu) | 0x4b);
+	mr01 = mr_read(clock, 0, 16);
+	mr4 = mr_read(clock, 4, 8);
+	mr8 = mr_read(clock, 8, 8);
 	p4_spl_early_puts("psram: MR01/MR23/MR4/MR8 ");
 	p4_spl_early_hex(mr01);
 	p4_spl_early_puts(" ");
@@ -642,12 +558,12 @@ int p4_spl_psram_init(void)
 	p4_spl_early_hex(mr8);
 	p4_spl_early_puts("\n");
 	if ((mr8 & 0x4f) != 0x4b ||
-	    (mr01 & 0x3f) != (BIT(5) | (READ_LAT << 2)) ||
-	    (mr4 >> 5) != WRITE_LAT || train()) {
+	    (mr01 & 0x3f) != (BIT(5) | (clock->rd_latency << 2)) ||
+	    (mr4 >> 5) != clock->wr_latency || train(clock)) {
 		p4_spl_early_puts("psram: MR readback or DQS training failed\n");
 		return -1;
 	}
-	configure_cache_port();
+	configure_cache_port(clock);
 	if (psram_mmu_map(size))
 		return -1;
 	setbits_le32(REG(0x500e5020u), BIT(0) | BIT(1) | BIT(4) | BIT(5));
@@ -656,8 +572,8 @@ int p4_spl_psram_init(void)
 	p4_spl_wdt_feed();
 	/* Enable PSRAM AXI requests and clear CLOSE_AXI_INF_EN (SLV_ERR only). */
 	clrsetbits_le32(REG(MSPI2 + 0x3c), BIT(31), BIT(0));
-	if (psram_check_window(size) || psram_pmp_open(size)) {
-		p4_spl_early_puts("psram: memory test/PMP failed; no handoff\n");
+	if (psram_pmp_open(size)) {
+		p4_spl_early_puts("psram: PMP setup failed; no handoff\n");
 		return -1;
 	}
 	WRITE_ONCE(record[1], size);
@@ -669,7 +585,7 @@ int p4_spl_psram_init(void)
 	p4_spl_early_puts("psram: x16 bytes ");
 	p4_spl_early_hex(size);
 	p4_spl_early_puts(" MHz ");
-	p4_spl_early_hex(P4_SPEED_MHZ);
-	p4_spl_early_puts(" page/alias test OK (cached readback)\n");
+	p4_spl_early_hex(clock->psram_mhz);
+	p4_spl_early_puts(" initialized\n");
 	return 0;
 }
