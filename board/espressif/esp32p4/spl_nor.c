@@ -54,9 +54,13 @@
 #define ROM_CACHE_EN_IC1		0x4fc004e4u
 #define ROM_CACHE_EN_DC			0x4fc004f4u
 #define ROM_CACHE_EN_L2			0x4fc00504u
-/* rev1.3 mask-ROM Cache_Set_L2_Cache_Mode(size_idx, ways, line_idx). */
+/*
+ * Mask-ROM Cache_Set_L2_Cache_Mode(size_idx, ways, line_idx).
+ * TRM ch.9 / ESP-IDF cache_reg.h + rom/cache.h: 256 KiB L2 leaves
+ * 0x4ff40000..0x4ff80000 as non-cache HP SRAM on both rev1.3 and rev3.x.
+ */
 #define ROM_CACHE_SET_L2_MODE		0x4fc003d4u
-#define P4_L2_SIZE_512K			11u
+#define P4_L2_SIZE_256K			10u
 #define P4_L2_WAYS			8u
 #define P4_L2_LINE_128B			4u
 #define P4_CACHE_MAP_L2			BIT(5)
@@ -75,14 +79,14 @@ void p4_spl_cache_init(void)
 	u32 i;
 
 	/*
-	 * Cache geometry and flash table come from the rev1.3 mask ROM API;
+	 * Cache geometry and flash table come from the mask ROM API;
 	 * use this before any cached PSRAM access.
 	 */
 	((rom_void_fn)ROM_CACHE_INIT)();
 	/* The stack is live. Do not globally invalidate the shared L1 D-cache. */
 	clrsetbits_le32((void *)MMU_POWER_CTRL, MMU_PAGE_SIZE_MASK,
 			MMU_PAGE_SIZE_64K);
-	((void (*)(u32, u32, u32))ROM_CACHE_SET_L2_MODE)(P4_L2_SIZE_512K,
+	((void (*)(u32, u32, u32))ROM_CACHE_SET_L2_MODE)(P4_L2_SIZE_256K,
 				P4_L2_WAYS, P4_L2_LINE_128B);
 	((rom_flags_fn)ROM_CACHE_INVALIDATE_ALL)(P4_CACHE_MAP_L2);
 	for (i = 0; i < P4_MMU_ENTRY_COUNT; i++)

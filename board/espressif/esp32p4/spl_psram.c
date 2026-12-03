@@ -26,6 +26,21 @@
 #define LP_IO		0x50120000u
 #define LP_CLK		0x50111000u
 #define PMU		0x50115000u
+#define PMU_HP_ACTIVE_BIAS	(PMU + 0x18u)
+#define PMU_HP_ACTIVE_REGULATOR0	(PMU + 0x28u)
+#define PMU_POWER_DCDC_SWITCH	(PMU + 0x10cu)
+#define PMU_DCM_CTRL		(PMU + 0x204u)
+#define PMU_HP_DCM_VSET		GENMASK(22, 18)
+#define PMU_REGULATOR_DBIAS	GENMASK(31, 27)
+#define PMU_REGULATOR_XPD	BIT(18)
+#define PMU_DBIAS_SEL		BIT(14)
+#define PMU_HP_PVT_DBIAS	GENMASK(13, 9)
+#define PMU_DCDC_SWITCH_FORCE	GENMASK(1, 0)
+#define PMU_DCDC_DONE_FORCE	BIT(7)
+#define PMU_DCDC_ON_REQ		BIT(0)
+#define PMU_DCDC_FB_RES_FORCE_PD	BIT(11)
+#define LP_SYS_CTRL		0x50110008u
+#define LP_SYS_FIB_SEL		GENMASK(28, 21)
 #define EFUSE		0x5012d000u
 #define MSPI2		0x5008e000u
 #define MSPI3		0x5008f000u
@@ -50,6 +65,7 @@
 #define CPLL_CLOCK_EN	BIT(17)
 #define CPLL_I2C_ADDR	0x67
 #define MPLL_I2C_ADDR	0x63
+#define BIAS_I2C_ADDR	0x6a
 #define ROM_SET_CPU_MHZ	0x4fc00044u
 #define CAL_STOP	BIT(9)
 #define CAL_DONE	BIT(8)
@@ -66,7 +82,9 @@
 #define PSRAM_CS	BIT(1)
 
 #define P4_SPEED_MHZ (IS_ENABLED(CONFIG_ESP32P4_SPL_PSRAM_200MHZ) ? 200u : 80u)
-#define P4_CPLL_MHZ (P4_SPEED_MHZ == 200u ? 400u : 360u)
+#define P4_CPLL_MHZ 360u
+#define P4_CPU_DIV (P4_SPEED_MHZ == 200u ? 1u : 2u)
+#define P4_MEM_DIV (P4_CPLL_MHZ / 180u / P4_CPU_DIV)
 #define P4_MPLL_MHZ (P4_SPEED_MHZ == 200u ? 400u : 320u)
 #define READ_LAT (P4_SPEED_MHZ == 200u ? 4u : 2u)
 #define WRITE_LAT (P4_SPEED_MHZ == 200u ? 1u : 2u)
@@ -100,6 +118,16 @@ static int pll_rw(u8 slave, u8 addr, u8 *value, bool write)
 	return 0;
 }
 
+static int pll_rmw(u8 slave, u8 addr, u8 mask, u8 val)
+{
+	u8 cur;
+
+	if (pll_rw(slave, addr, &cur, false))
+		return -1;
+	cur = (cur & ~mask) | (val & mask);
+	return pll_rw(slave, addr, &cur, true);
+}
+
 static void pll_i2c_select(u32 master_select)
 {
 	setbits_le32(REG(HP_CLK_CTRL), BIT(28));
@@ -121,12 +149,9 @@ static int update_root_dividers(void)
  * TRM ch.16 Low-Power Management: PMU_IMM_HP_CK_POWER.
  * TRM ch.49 Analog I2C Controller: ANA_CONF2 routes CPU_PLL to I2C0.
  *
- * On EN reset, the ROM leaves SYS_CLK at 20 MHz. Establish the clock
- * tree before opening the PSRAM AXI path, as bootloader_clock_configure()
- * does before application PSRAM initialization. The P4 clock constraint
- * in esp_clk_utils_mspi_speed_mode_sync_before_cpu_freq_switching()
- * requires the AXI clock to be at least the PSRAM clock. Keep MEM/SYS
- * at CPLL / 2 and APB at CPLL / 4.
+ * Configure the HP clock tree before opening the PSRAM AXI path,
+ * following ESP-IDF rtc_clk_cpu_freq_to_cpll_mhz() for pre-v3 silicon.
+ * Both PSRAM configurations use MEM/SYS at 180 MHz and APB at 90 MHz.
  */
 static int psram_init_axi_clock(void)
 {
@@ -150,14 +175,12 @@ static int psram_init_axi_clock(void)
 		return -ETIMEDOUT;
 	setbits_le32(REG(PLL_CAL), CPU_PLL_CAL_STOP);
 
-	/*
-	 * Program and apply the /2 CPU divisor before lifting MEM to /1.
-	 * APB retains /2 of SYS. Switch the root only once these are live.
-	 */
-	clrsetbits_le32(REG(ROOT_CLK_CTRL0), CPU_DIV_FIELDS, BIT(5));
+	/* Apply CPU_CLK_DIV_NUM and MEM_CLK_DIV_NUM before selecting CPLL. */
+	clrsetbits_le32(REG(ROOT_CLK_CTRL0), CPU_DIV_FIELDS,
+			(P4_CPU_DIV - 1) << 5);
 	if (update_root_dividers())
 		return -ETIMEDOUT;
-	writel(0, REG(ROOT_CLK_CTRL1)); /* MEM and SYS divide by one */
+	writel(P4_MEM_DIV - 1, REG(ROOT_CLK_CTRL1)); /* SYS /1 */
 	if (update_root_dividers())
 		return -ETIMEDOUT;
 	writel(BIT(16), REG(ROOT_CLK_CTRL2)); /* APB divides SYS by two */
@@ -166,8 +189,44 @@ static int psram_init_axi_clock(void)
 		return -ETIMEDOUT;
 
 	clrsetbits_le32(REG(HP_CLK_CTRL), HP_ROOT_SRC, HP_ROOT_CPLL);
-	((void (*)(u32))ROM_SET_CPU_MHZ)(P4_CPLL_MHZ / 2u);
+	((void (*)(u32))ROM_SET_CPU_MHZ)(P4_CPLL_MHZ / P4_CPU_DIV);
 	return 0;
+}
+
+/*
+ * TRM ch.16 Low-Power Management — PMU_HP_ACTIVE_DCM_VSET,
+ * PMU_HP_ACTIVE_HP_REGULATOR0, and PMU_DCM_CTRL_REG. Match ESP-IDF
+ * rtc_clk_init(): keep the internal HP regulator on while the external
+ * converter starts, then let the PMU use the external rail before switching to
+ * CPLL. On rev3.1+, force-PD the DCDC feedback resistor during startup and
+ * switch LP_SYSTEM_REG_LP_FIB_SEL to dig_fib_reg before dropping the LDO.
+ */
+static void power_hp_dcdc(void)
+{
+	u32 version = readl(REG(EFUSE + 0x4c));
+	u32 chip_rev = p4_spl_chip_rev();
+	u32 cal = (readl(REG(EFUSE + 0x54)) >> 16) & 0xf;
+	u32 blk = ((version >> 11) & 7) * 100 + ((version >> 8) & 7);
+	u32 dbias = blk >= 2 && blk != 100 && cal ? cal + 16 : 24;
+	u32 pvt = (readl(REG(PMU_HP_ACTIVE_REGULATOR0)) & PMU_HP_PVT_DBIAS) >> 9;
+	u32 vset = max_t(u32, pvt, 27);
+
+	clrsetbits_le32(REG(PMU_HP_ACTIVE_REGULATOR0), PMU_REGULATOR_DBIAS,
+			(dbias << 27) | PMU_REGULATOR_XPD);
+	if (chip_rev >= 301u)
+		setbits_le32(REG(PMU_DCM_CTRL), PMU_DCDC_FB_RES_FORCE_PD);
+	clrsetbits_le32(REG(PMU_DCM_CTRL), PMU_DCDC_DONE_FORCE, PMU_DCDC_ON_REQ);
+	clrbits_le32(REG(PMU_POWER_DCDC_SWITCH), PMU_DCDC_SWITCH_FORCE);
+	clrsetbits_le32(REG(PMU_HP_ACTIVE_BIAS), PMU_HP_DCM_VSET, vset << 18);
+	setbits_le32(REG(PMU_HP_ACTIVE_REGULATOR0), PMU_DBIAS_SEL);
+	/* rtc_clk_init() allows 1 ms for the DCDC handover. */
+	udelay(1000);
+	if (chip_rev >= 301u) {
+		clrsetbits_le32(REG(LP_SYS_CTRL), LP_SYS_FIB_SEL, 0xefu << 21);
+		clrbits_le32(REG(PMU_DCM_CTRL), PMU_DCDC_FB_RES_FORCE_PD);
+		udelay(10);
+	}
+	clrbits_le32(REG(PMU_HP_ACTIVE_REGULATOR0), PMU_REGULATOR_XPD);
 }
 
 static void power_vo2(void)
@@ -191,6 +250,21 @@ static void power_vo2(void)
 	udelay(20);
 }
 
+/*
+ * TRM ch.16 Low-Power Management — PMU_RF_PWC_REG (PMU_MSPI_PHY_XPD).
+ * TRM ch.49 Analog I2C Controller — LP_I2C_ANA_MST_ANA_CONF2_REG routes
+ * I2C_BIAS (0x6a) via BIT(12) (ESP-IDF pmu_init.c / regi2c_bias.h / regi2c_impl.c).
+ */
+static int rev3_analog_bias_init(void)
+{
+	setbits_le32(REG(PMU + 0x15c), MPLL_POWER | I2C_POWER | I2C_RESETB);
+	pll_i2c_select(BIT(12)); /* REGI2C_BIAS_MST_SEL (0x6a) */
+	if (pll_rmw(BIAS_I2C_ADDR, 0, 0xf0u, 12u << 4) ||
+	    pll_rmw(BIAS_I2C_ADDR, 1, 0x0fu, 12u))
+		return -1;
+	return 0;
+}
+
 static int mpll_init(void)
 {
 	u8 v;
@@ -198,23 +272,40 @@ static int mpll_init(void)
 	power_vo2();
 	setbits_le32(REG(PMU + 0x15c), MPLL_POWER | I2C_POWER | I2C_RESETB);
 	pll_i2c_select(BIT(9));
-	clrbits_le32(REG(PLL_CAL), CAL_STOP);
-	if (pll_rw(MPLL_I2C_ADDR, 3, &v, false))
-		return -1;
-	v |= 3u << 4;
-	if (pll_rw(MPLL_I2C_ADDR, 3, &v, true) || pll_rw(MPLL_I2C_ADDR, 1, &v, false))
-		return -1;
-	v &= ~BIT(5);
-	if (pll_rw(MPLL_I2C_ADDR, 1, &v, true))
-		return -1;
-	v |= BIT(5);
-	if (pll_rw(MPLL_I2C_ADDR, 1, &v, true))
-		return -1;
-	/* 40 MHz XTAL, reference divisor 2. */
-	v = ((P4_MPLL_MHZ / 20 - 1) << 3) | 1;
-	if (pll_rw(MPLL_I2C_ADDR, 2, &v, true) || spin_mask(PLL_CAL, CAL_DONE, true))
-		return -1;
-	setbits_le32(REG(PLL_CAL), CAL_STOP);
+	if (p4_spl_chip_rev() >= 300u) {
+		/* ESP-IDF clk_ll_mpll_set_config_v3() for rev3+ silicon. */
+		if (pll_rmw(MPLL_I2C_ADDR, 1, 0x03u, 3u) ||
+		    pll_rmw(MPLL_I2C_ADDR, 1, BIT(2), BIT(2)) ||
+		    pll_rmw(MPLL_I2C_ADDR, 2, 0xf8u, 9u << 3) ||
+		    pll_rmw(MPLL_I2C_ADDR, 3, 0x30u, 3u << 4) ||
+		    pll_rmw(MPLL_I2C_ADDR, 1, BIT(2), 0))
+			return -1;
+		clrbits_le32(REG(PLL_CAL), CAL_STOP);
+		if (pll_rmw(MPLL_I2C_ADDR, 2, 0xf8u, (P4_MPLL_MHZ / 20 - 1) << 3) ||
+		    spin_mask(PLL_CAL, CAL_DONE, true))
+			return -1;
+		setbits_le32(REG(PLL_CAL), CAL_STOP);
+	} else {
+		clrbits_le32(REG(PLL_CAL), CAL_STOP);
+		if (pll_rw(MPLL_I2C_ADDR, 3, &v, false))
+			return -1;
+		v |= 3u << 4;
+		if (pll_rw(MPLL_I2C_ADDR, 3, &v, true) ||
+		    pll_rw(MPLL_I2C_ADDR, 1, &v, false))
+			return -1;
+		v &= ~BIT(5);
+		if (pll_rw(MPLL_I2C_ADDR, 1, &v, true))
+			return -1;
+		v |= BIT(5);
+		if (pll_rw(MPLL_I2C_ADDR, 1, &v, true))
+			return -1;
+		/* 40 MHz XTAL, reference divisor 2. */
+		v = ((P4_MPLL_MHZ / 20 - 1) << 3) | 1;
+		if (pll_rw(MPLL_I2C_ADDR, 2, &v, true) ||
+		    spin_mask(PLL_CAL, CAL_DONE, true))
+			return -1;
+		setbits_le32(REG(PLL_CAL), CAL_STOP);
+	}
 
 	setbits_le32(REG(HP_CLK + 0x14), BIT(31)); /* PSRAM sys clock */
 	clrsetbits_le32(REG(HP_CLK + 0x30), (3u << 12) | (0xffu << 16),
@@ -498,8 +589,14 @@ int p4_spl_psram_init(void)
 {
 	u32 *record = REG(P4_EXT_HANDOFF);
 	u32 mr01, mr23, mr4, mr8, id, size;
+	u32 rev = p4_spl_chip_rev();
 
 	WRITE_ONCE(record[0], 0);
+	power_hp_dcdc();
+	if (p4_spl_chip_rev() >= 300u && rev3_analog_bias_init()) {
+		p4_spl_early_puts("psram: rev3 analog bias setup failed\n");
+		return -1;
+	}
 	if (psram_init_axi_clock()) {
 		p4_spl_early_puts("psram: AXI clock setup failed\n");
 		return -ETIMEDOUT;
@@ -565,6 +662,8 @@ int p4_spl_psram_init(void)
 	}
 	WRITE_ONCE(record[1], size);
 	WRITE_ONCE(record[2], ~size);
+	WRITE_ONCE(record[3], rev);
+	WRITE_ONCE(record[4], ~rev);
 	asm volatile("fence rw,w" ::: "memory");
 	WRITE_ONCE(record[0], P4_EXT_MAGIC);
 	p4_spl_early_puts("psram: x16 bytes ");

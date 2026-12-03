@@ -143,6 +143,9 @@ void harts_early_init(void)
 			asm volatile("wfi");
 	}
 	p4_systimer_enable();
+	p4_spl_puts("P4SPL: chip rev ");
+	p4_spl_early_hex(p4_spl_chip_rev());
+	p4_spl_puts("\n");
 	p4_spl_puts("P4SPL: native hardware init returned\n");
 }
 
