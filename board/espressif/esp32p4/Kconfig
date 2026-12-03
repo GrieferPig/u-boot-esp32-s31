@@ -17,12 +17,13 @@ config BOARD_SPECIFIC_OPTIONS
 	select GENERIC_RISCV
 	select SUPPORT_SPL
 
-config ESP32P4_SPL_PSRAM_200MHZ
-	bool "Run rev1.3 AP Hex PSRAM at 200 MHz"
+config ESP32P4_SPL_PSRAM_AUTOSPEED
+	bool "Select ESP32-P4 PSRAM clock by chip revision"
 	depends on SPL
+	default y
 	help
-	  Select the validated 200 MHz timing profile. The default
-	  is the board's 80 MHz configuration.
+	  Select the highest supported timing profile for the detected chip
+	  revision. Disable for 80 MHz.
 
 config ESP32P4_SPL_FIT_PAYLOAD
 	def_bool y
@@ -50,7 +51,7 @@ config ESP32P4_SRAM_ONLY
 	bool "Run U-Boot proper from internal SRAM"
 	select BOARD_PRELOADED_RUNTIME
 	help
-	  Load U-Boot proper into the lower half of the HP SRAM (0x4ff00000) so
+	  Load U-Boot proper into the middle 256 KiB of HP SRAM (0x4ff40000) so
 	  it does not depend on the PSRAM window the ROM leaves mapped.
 
 endif

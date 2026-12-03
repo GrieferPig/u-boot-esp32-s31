@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Minimal early policy for the ESP32-P4 rev1.3 mask-ROM boot contract.
+ * Minimal early policy for the ESP32-P4 (rev1.3 and rev3.x) mask-ROM boot contract.
  * Register fields: ESP32-P4 rev1.3 TRM, eFuse, LP_WDT and TIMG chapters.
  */
 #include <asm/io.h>
@@ -83,11 +83,18 @@ static void wdt_start(void)
  * entries whose policy is unambiguous in the rev1.3 memory map are used.
  * Never unlock a ROM-locked entry or widen the PSRAM window here.
  */
-static int protect_regions(void)
+static int protect_regions(u32 chip_rev)
 {
 	u32 p0, p1, p2, p3;
 	const u32 want0 = 0x009d9b9b, want1 = 0x001d000f;
 	const u32 want2 = 0x1f000000, want3 = 0x9b000000;
+	/*
+	 * With a 256 KiB L2 cache, non-cache HP SRAM (covering both our
+	 * 0x4ff40000..0x4ff80000 bootloader and the revision's ROM data) is
+	 * 0x4ff00000..0x4ff80000 on rev1.3 and 0x4ff40000..0x4ffc0000 on rev3.x.
+	 */
+	const u32 sram_lo = chip_rev >= 300u ? 0x4ff40000u : 0x4ff00000u;
+	const u32 sram_hi = chip_rev >= 300u ? 0x4ffc0000u : 0x4ff80000u;
 
 	asm volatile("csrr %0, pmpcfg0; csrr %1, pmpcfg1; "
 		     "csrr %2, pmpcfg2; csrr %3, pmpcfg3"
@@ -103,8 +110,8 @@ static int protect_regions(void)
 	PMP_ADDR(pmpaddr0, 0x09ffffffu); /* locked RW 0x20000000..0x30000000 */
 	PMP_ADDR(pmpaddr1, 0x0ffc3fffu); /* locked RW SRAM cache-controller aperture */
 	PMP_ADDR(pmpaddr2, 0x13f03fffu); /* locked RX boot ROM */
-	PMP_ADDR(pmpaddr3, 0x13fc0000u); /* lower limit of SRAM entry */
-	PMP_ADDR(pmpaddr4, P4_PHYS_SRAM_END >> 2); /* TOR RWX retained HP SRAM */
+	PMP_ADDR(pmpaddr3, sram_lo >> 2); /* lower limit of non-cache SRAM */
+	PMP_ADDR(pmpaddr4, sram_hi >> 2); /* TOR RWX non-cache HP SRAM */
 	PMP_ADDR(pmpaddr6, 0x107fffffu); /* RX flash mapping */
 	PMP_ADDR(pmpaddr11, 0x14042fffu); /* RWX LP SRAM */
 	PMP_ADDR(pmpaddr15, 0x1401ffffu); /* locked RW HP peripheral range */
@@ -156,9 +163,22 @@ static void memory_attributes(void)
 	asm volatile("fence rw,rw; fence.i" ::: "memory");
 }
 
-int p4_spl_hw_init(void)
+/*
+ * TRM ch.4 eFuse Controller — EFUSE_RD_MAC_SYS_2_REG (EFUSE_BASE + 0x4c):
+ * wafer_version_major = {bit 23, bits [5:4]}, wafer_version_minor = bits [3:0].
+ */
+u32 p4_spl_chip_rev(void)
 {
 	u32 rev = readl(REG(EFUSE_BASE + 0x4c));
+	u32 major = (((rev >> 23) & 1u) << 2) | ((rev >> 4) & 3u);
+	u32 minor = rev & 0xfu;
+
+	return major * 100u + minor;
+}
+
+int p4_spl_hw_init(void)
+{
+	u32 chip_rev = p4_spl_chip_rev();
 	u32 crypt = (readl(REG(EFUSE_BASE + 0x34)) >> 18) & 7;
 
 	/*
@@ -168,13 +188,13 @@ int p4_spl_hw_init(void)
 	if ((readl(REG(EFUSE_BASE + 0x38)) & BIT(20)) ||
 	    ((crypt ^ (crypt >> 1) ^ (crypt >> 2)) & 1))
 		return -1;
-	if ((rev & (BIT(23) | 0x3f)) != 0x13)
+	if (chip_rev != 103u && (chip_rev < 300u || chip_rev >= 400u))
 		return -2;
 	wdt_start();
 	/* Route mode-1 brownout to the hardware reset, not a soft handler. */
 	clrbits_le32(REG(0x5011301cu), BIT(1));
 	setbits_le32(REG(0x50113004u), BIT(31));
-	if (protect_regions())
+	if (protect_regions(chip_rev))
 		return -3;
 	memory_attributes();
 	return 0;

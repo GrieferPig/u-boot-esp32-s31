@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * ESP32-P4 board support (M-mode, noMMU, no OpenSBI).
+ * ESP32-P4 board support (M-mode, no OpenSBI).
  *
  * Two phases share this file:
  *  - SPL: runs from internal SRAM, brings PSRAM up and loads U-Boot proper.
@@ -25,7 +25,7 @@
 DECLARE_GLOBAL_DATA_PTR;
 
 #define P4_SRAM_TOP		P4_LOW_SRAM_TOP
-#define P4_SRAM_MID_BASE	0x4ff00000
+#define P4_SRAM_MID_BASE	P4_PROPER_BASE
 #define P4_SRAM_MID_TOP	P4_LOW_SRAM_TOP
 
 #if defined(CONFIG_SPL_BUILD)
@@ -208,8 +208,11 @@ void hw_watchdog_init(void)
 
 int board_late_init(void)
 {
+	u32 rev = p4_ext_chip_rev();
+
 	puts("P4_UBOOT: native M-mode bootloader active\n");
 	if (IS_ENABLED(CONFIG_ESP32P4_SRAM_ONLY))
-		printf("P4_UBOOT: PSRAM %u MiB from SPL\n", p4_ext_size() >> 20);
+		printf("P4_UBOOT: PSRAM %u MiB, chip rev v%u.%u from SPL\n",
+		       p4_ext_size() >> 20, rev / 100, rev % 100);
 	return 0;
 }

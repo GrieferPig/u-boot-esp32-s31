@@ -3,16 +3,17 @@
 #define ESP32P4_PSRAM_HANDOFF_H
 
 #include <linux/compiler.h>
+#include <asm/arch-esp32p4/boot-layout.h>
 
 #define P4_EXT_RAM_BASE 0x48000000u
 #define P4_EXT_PAGE 0x10000u
 #define P4_EXT_MIN (16u << 20) /* retained DTB and Linux fixed image ABI */
 #define P4_EXT_MAX (64u << 20) /* 1024 pages; aperture ends at 0x4c000000 */
-#define P4_EXT_HANDOFF 0x4ff3c040u /* SPL to U-Boot proper */
+#define P4_EXT_HANDOFF (P4_LOW_SRAM_TOP + 0x40u) /* SPL to U-Boot proper */
 #define P4_EXT_MAGIC 0x5034524du
 
 /* SPL and U-Boot proper share the validation record until Linux starts. */
-#define P4_FIT_HANDOFF 0x4ff3c080u
+#define P4_FIT_HANDOFF (P4_LOW_SRAM_TOP + 0x80u)
 #define P4_FIT_MAGIC_XIP 0x50344658u
 /* TRM ch.9 System and Memory - MSPI maps NOR into the CPU instruction window. */
 #define P4_FLASH_WIN 0x40000000u
@@ -38,6 +39,11 @@ static __always_inline int p4_ext_valid_size(unsigned int size)
 	       !(size & (size - 1));
 }
 
+static __always_inline int p4_valid_chip_rev(unsigned int rev)
+{
+	return rev == 103u || (rev >= 300u && rev < 400u);
+}
+
 static inline unsigned int p4_ext_pmpaddr(unsigned int size)
 {
 	return (P4_EXT_RAM_BASE >> 2) | ((size >> 3) - 1);
@@ -53,6 +59,18 @@ static __always_inline unsigned int p4_ext_size(void)
 	asm volatile("fence r,r" ::: "memory");
 	size = READ_ONCE(record[1]);
 	return READ_ONCE(record[2]) == ~size && p4_ext_valid_size(size) ? size : 0;
+}
+
+static __always_inline unsigned int p4_ext_chip_rev(void)
+{
+	const unsigned int *record = (const void *)P4_EXT_HANDOFF;
+	unsigned int rev;
+
+	if (READ_ONCE(record[0]) != P4_EXT_MAGIC)
+		return 0;
+	asm volatile("fence r,r" ::: "memory");
+	rev = READ_ONCE(record[3]);
+	return READ_ONCE(record[4]) == ~rev && p4_valid_chip_rev(rev) ? rev : 0;
 }
 
 #endif
