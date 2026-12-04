@@ -154,7 +154,7 @@ static int p4_prep_dtb(const struct p4_fit_handoff *fit)
 	u32 size = p4_ext_size(), rev = p4_ext_chip_rev(), final;
 	int chosen, mem, ret;
 	const char *bootargs = env_get("bootargs");
-	fdt32_t reg[2], rev_be;
+	fdt32_t reg[2], rev_be, flash_id_be;
 
 	if (!size || !rev) {
 		puts("p4: missing SPL RAM/revision handoff\n");
@@ -184,8 +184,13 @@ static int p4_prep_dtb(const struct p4_fit_handoff *fit)
 
 	chosen = fdt_path_offset(fdt, "/chosen");
 	rev_be = cpu_to_fdt32(rev);
+	flash_id_be = cpu_to_fdt32(fit->flash_jedec_id);
 	if (chosen < 0 ||
 	    fdt_setprop(fdt, chosen, "espressif,chip-revision", &rev_be, sizeof(rev_be)) ||
+	    (fit->flash_jedec_id &&
+	     fit->flash_jedec_id_inv == ~fit->flash_jedec_id &&
+	     fdt_setprop(fdt, chosen, "espressif,flash-jedec-id",
+			 &flash_id_be, sizeof(flash_id_be))) ||
 	    (bootargs && fdt_setprop_string(fdt, chosen, "bootargs", bootargs)) ||
 	    p4_fixup_dma_sram(fdt, rev) ||
 	    fdt_pack(fdt)) {

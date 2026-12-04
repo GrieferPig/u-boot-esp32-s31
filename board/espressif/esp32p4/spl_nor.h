@@ -4,4 +4,5 @@
 
 int p4_spl_flash_init(u32 size);
 
+u32 p4_spl_flash_jedec_id(void);
 #endif

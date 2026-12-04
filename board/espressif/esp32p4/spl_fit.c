@@ -24,8 +24,7 @@ static_assert(CONFIG_SPL_OF_LIBFDT_ASSUME_MASK == 0,
  */
 #include "psram-handoff.h"
 
-#define FIT_OFF   0x000f0000U
-#define HDR_LIMIT 0x00010000U
+#define HDR_LIMIT (P4_FIT_UBOOT_OFF - P4_FIT_OFF)
 #define CHUNK     0x4000U
 struct fit_slot {
 	const char *node, *type, *os;
@@ -33,7 +32,7 @@ struct fit_slot {
 };
 
 static const struct fit_slot slots[] = {
-	{ "uboot", "standalone", "u-boot", 0x100000, P4_PROPER_BASE, P4_PROPER_SLOT },
+	{ "uboot", "standalone", "u-boot", P4_FIT_UBOOT_OFF, P4_PROPER_BASE, P4_PROPER_SLOT },
 	{ "linux", "kernel", "linux", P4_FIT_IMAGE_OFF, P4_FIT_IMAGE, P4_FIT_IMAGE_FLASH_LIMIT },
 	{ "dtb", "flat_dt", "linux", P4_FIT_DTB_OFF, P4_FIT_DTB, P4_FIT_DTB_LIMIT },
 };
@@ -78,7 +77,7 @@ static int describe(const void *f, int images, int i, struct payload *p)
 	if (n < 0 || !fit_string_equal(f, n, "type", s->type) ||
 	    !fit_string_equal(f, n, "os", s->os) ||
 	    !fit_string_equal(f, n, "arch", "riscv") ||
-	    getnum(f, n, "data-position", &off) || off != s->off - FIT_OFF ||
+	    getnum(f, n, "data-position", &off) || off != s->off - P4_FIT_OFF ||
 	    getnum(f, n, "data-size", &p->len) || p->len < 64 || p->len > s->limit ||
 	    getnum(f, n, "load", &load) || load != s->dst ||
 	    (i < 2 && (getnum(f, n, "entry", &entry) || entry != s->dst)) ||
@@ -96,9 +95,41 @@ static int describe(const void *f, int images, int i, struct payload *p)
 	return 0;
 }
 
-int p4_spl_load_fit(void)
+/* Variable rootfs boundary in the fixed 16 MiB mapped window. */
+static bool p4_fit_check_partitions(const void *dtb, u32 kernel_len)
 {
-	const void *f = (const void *)(P4_FLASH_WIN + FIT_OFF);
+	const fdt32_t *reg;
+	u32 root_offset = 0, kernel_size = 0;
+	int len, node, parent = fdt_path_offset(dtb, "/flash@40000000/partitions");
+
+	if (parent < 0)
+		return false;
+	fdt_for_each_subnode(node, dtb, parent) {
+		if (fit_string_equal(dtb, node, "label", "rootfs")) {
+			reg = fdt_getprop(dtb, node, "reg", &len);
+			if (root_offset || !reg || len != sizeof(*reg) * 2)
+				return false;
+			root_offset = fdt32_to_cpu(reg[0]);
+			if (root_offset < P4_FIT_ROOTFS_MIN ||
+			    root_offset > P4_FIT_ROOTFS_MAX ||
+			    (root_offset & (P4_EXT_PAGE - 1)) ||
+			    fdt32_to_cpu(reg[1]) != P4_FLASH_MAPPED_SIZE - root_offset)
+				return false;
+		} else if (fit_string_equal(dtb, node, "label", "kernel")) {
+			reg = fdt_getprop(dtb, node, "reg", &len);
+			if (kernel_size || !reg || len != sizeof(*reg) * 2 ||
+			    fdt32_to_cpu(reg[0]) != P4_FIT_IMAGE_OFF)
+				return false;
+			kernel_size = fdt32_to_cpu(reg[1]);
+		}
+	}
+	return root_offset && kernel_size == root_offset - P4_FIT_IMAGE_OFF &&
+	       kernel_len <= kernel_size;
+}
+
+int p4_spl_load_fit(u32 jedec_id)
+{
+	const void *f = (const void *)(P4_FLASH_WIN + P4_FIT_OFF);
 	struct payload p[ARRAY_SIZE(slots)];
 	int i, conf, images;
 	u32 off, n;
@@ -124,6 +155,11 @@ int p4_spl_load_fit(void)
 	for (i = 0; i < ARRAY_SIZE(slots); i++)
 		if (describe(f, images, i, &p[i]))
 			goto invalid;
+	if (fdt_check_full((void *)P4_FIT_DTB, p[2].len) ||
+	    fdt_totalsize((void *)P4_FIT_DTB) != p[2].len ||
+	    !p4_fit_check_partitions((void *)P4_FIT_DTB, p[1].len))
+		goto invalid;
+
 	/* Only U-Boot proper is copied. Linux and its original DTB stay in NOR. */
 	for (i = 0; i < ARRAY_SIZE(slots); i++) {
 		const struct fit_slot *s = &slots[i];
@@ -153,14 +189,14 @@ int p4_spl_load_fit(void)
 		printf("P4 FIT: %s SHA256 OK (%u bytes)\n", s->node, p[i].len);
 	}
 	/* ROM-mapped kernel length excludes BSS and must match the FIT input. */
-	if (fdt_check_full((void *)P4_FIT_DTB, p[2].len) ||
-	    fdt_totalsize((void *)P4_FIT_DTB) != p[2].len ||
-	    readl((void *)(P4_FIT_IMAGE + 0x38)) != 0x05435352 ||
+	if (readl((void *)(P4_FIT_IMAGE + 0x38)) != 0x05435352 ||
 	    readl((void *)(P4_FIT_IMAGE + 0x14)) ||
 	    readl((void *)(P4_FIT_IMAGE + 0x10)) != p[1].len)
 		goto invalid;
 	rec->image_len = p[1].len;
 	rec->dtb_len = p[2].len;
+	rec->flash_jedec_id = jedec_id;
+	rec->flash_jedec_id_inv = ~jedec_id;
 	memcpy(rec->image_hash, p[1].hash, SHA256_SUM_LEN);
 	memcpy(rec->dtb_hash, p[2].hash, SHA256_SUM_LEN);
 	asm volatile("fence rw,w" ::: "memory");

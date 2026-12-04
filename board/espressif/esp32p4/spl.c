@@ -151,6 +151,8 @@ void harts_early_init(void)
 
 void spl_board_init(void)
 {
+	u32 jedec_id;
+
 	p4_spl_puts("ESP32-P4 SPL active\n");
 	p4_spl_cache_init();
 
@@ -162,13 +164,18 @@ void spl_board_init(void)
 
 	p4_spl_puts("spl: psram ready\n");
 
+	jedec_id = p4_spl_flash_jedec_id();
+	p4_spl_puts("spl: flash JEDEC ");
+	p4_spl_early_hex(jedec_id);
+	p4_spl_puts("\n");
+
 	if (p4_spl_flash_init(0x01000000)) {
 		p4_spl_puts("spl: flash map failed; boot stopped\n");
 		for (;;)
 			;
 	}
 
-	if (p4_spl_load_fit())
+	if (p4_spl_load_fit(jedec_id))
 		for (;;)
 			asm volatile("wfi");
 	p4_spl_enter_uboot(0);

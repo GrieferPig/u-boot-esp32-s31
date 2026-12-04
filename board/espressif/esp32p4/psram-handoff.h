@@ -17,11 +17,17 @@
 #define P4_FIT_MAGIC_XIP 0x50344658u
 /* TRM ch.9 System and Memory - MSPI maps NOR into the CPU instruction window. */
 #define P4_FLASH_WIN 0x40000000u
-#define P4_FIT_IMAGE_OFF 0x200000u
-#define P4_FIT_DTB_OFF 0xb00000u
+/* Shared S31/P4 boot prefix; the FIT resides in the U-Boot slot. */
+#define P4_FIT_OFF 0x00e000u
+#define P4_FIT_UBOOT_OFF 0x00f000u
+#define P4_FIT_DTB_OFF 0x05e000u
+#define P4_FIT_IMAGE_OFF 0x400000u
+#define P4_FLASH_MAPPED_SIZE 0x1000000u
+#define P4_FIT_ROOTFS_MIN 0x500000u
+#define P4_FIT_ROOTFS_MAX 0xf00000u
 #define P4_FIT_IMAGE (P4_FLASH_WIN + P4_FIT_IMAGE_OFF)
 #define P4_FIT_DTB (P4_FLASH_WIN + P4_FIT_DTB_OFF)
-#define P4_FIT_IMAGE_FLASH_LIMIT (P4_FIT_DTB_OFF - P4_FIT_IMAGE_OFF)
+#define P4_FIT_IMAGE_FLASH_LIMIT (P4_FIT_ROOTFS_MAX - P4_FIT_IMAGE_OFF)
 #define P4_FIT_DTB_LIMIT 0x00010000u
 #define P4_FIT_HASH_SIZE 32u
 
@@ -31,6 +37,8 @@ struct p4_fit_handoff {
 	unsigned int dtb_len;
 	unsigned char image_hash[P4_FIT_HASH_SIZE];
 	unsigned char dtb_hash[P4_FIT_HASH_SIZE];
+	unsigned int flash_jedec_id;
+	unsigned int flash_jedec_id_inv;
 };
 
 static __always_inline int p4_ext_valid_size(unsigned int size)
