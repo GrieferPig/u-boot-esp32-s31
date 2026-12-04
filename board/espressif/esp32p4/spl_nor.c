@@ -107,44 +107,106 @@ int p4_spl_flash_init(u32 size)
 }
 
 /*
- * Read the serial NOR's JEDEC ID on MSPI1 while SPL is still in internal
- * SRAM and before it uses the XIP mapping. 0x9f has no address, dummy
- * cycles or write payload, and does not change the flash's state.
+ * SPI_MEM_C_* in the ESP32-P4 hw_ver1 and hw_ver3 register maps. The
+ * SPI1 command engine shares the flash pins with the cache engine.
+ */
+#define MSPI_CMD                0x00
+#define MSPI_CTRL               0x08
+#define MSPI_USER               0x18
+#define MSPI_USER1              0x1c
+#define MSPI_USER2              0x20
+#define MSPI_MOSI_DLEN          0x24
+#define MSPI_MISO_DLEN          0x28
+#define MSPI_W0                 0x58
+#define MSPI_CMD_USR            BIT(18)
+#define MSPI_CTRL_WP_HIGH       BIT(21)
+#define MSPI_USER_MISO          BIT(28)
+#define MSPI_USER_DUMMY         BIT(29)
+#define MSPI_USER_COMMAND       BIT(31)
+#define MSPI_USER1_DUMMY_MASK   GENMASK(5, 0)
+#define MSPI_USER2_CMD_LEN(n)   (((n) - 1) << 28)
+#define NOR_RDID                0x9f
+
+/*
+ * ESP-IDF P4 rom.ld and rom.eco5.ld, esp_rom_spiflash_legacy_data_t:
+ * the ROM stores an SRAM pointer to a 24-byte flash descriptor followed
+ * by dummy_len_plus[]. Use element 1 for the SPI1 receive timing.
+ */
+#define ROM_FLASH_DATA_PTR_V1   0x4ff3ffe8ul
+#define ROM_FLASH_DATA_PTR_V3   0x4ffbffe8ul
+#define ROM_FLASH_SPI1_DUMMY    25u
+#define ROM_FLASH_DATA_SRAM     0x4ff00000ul
+#define ROM_FLASH_DATA_END      0x4ffc0000ul
+
+static bool mspi1_wait_user(void *spi)
+{
+	unsigned int i;
+
+	for (i = 0; i < 100000; i++)
+		if (!(readl(spi + MSPI_CMD) & MSPI_CMD_USR))
+			return true;
+
+	return false;
+}
+
+/*
+ * Issue standard 1-1-1 RDID at the ROM's flash timing, before touching
+ * the PSRAM clocks or installing any SPL XIP mappings. As in ESP-IDF's
+ * bootloader_flash_execute_command_common(), discard the inherited SPI1
+ * read mode, drive WP high and apply the ROM's receive compensation.
  */
 u32 p4_spl_flash_jedec_id(void)
 {
 	void *spi = (void *)P4_MSPI1_BASE;
-	u32 user, user2, miso, fifo, id = 0;
-	unsigned int i;
+	ulong ptr_reg = p4_spl_chip_rev() >= 300u ? ROM_FLASH_DATA_PTR_V3 :
+						   ROM_FLASH_DATA_PTR_V1;
+	u32 legacy = readl((void *)ptr_reg);
+	u32 ctrl, user, user1, user2, mosi, miso, fifo, flags, raw;
+	u8 dummy;
 
-	for (i = 0; i < 100000; i++)
-		if (!(readl(spi) & BIT(18)))
-			break;
-	if (i == 100000)
+	if (!IS_ALIGNED(legacy, sizeof(u32)) ||
+	    legacy < ROM_FLASH_DATA_SRAM ||
+	    legacy >= ROM_FLASH_DATA_END - ROM_FLASH_SPI1_DUMMY)
 		return 0;
 
-	user = readl(spi + 0x18);
-	user2 = readl(spi + 0x20);
-	miso = readl(spi + 0x28);
-	fifo = readl(spi + 0x58);
+	dummy = readb((void *)(ulong)(legacy + ROM_FLASH_SPI1_DUMMY));
+	if (dummy > MSPI_USER1_DUMMY_MASK + 1 || !mspi1_wait_user(spi))
+		return 0;
 
-	writel(BIT(31) | BIT(28), spi + 0x18); /* command + MISO */
-	writel((7U << 28) | 0x9f, spi + 0x20);
-	writel(23, spi + 0x28);
-	writel(0, spi + 0x58);
-	writel(BIT(18), spi);
-	for (i = 0; i < 100000; i++)
-		if (!(readl(spi) & BIT(18))) {
-			u32 raw = readl(spi + 0x58);
+	ctrl = readl(spi + MSPI_CTRL);
+	user = readl(spi + MSPI_USER);
+	user1 = readl(spi + MSPI_USER1);
+	user2 = readl(spi + MSPI_USER2);
+	mosi = readl(spi + MSPI_MOSI_DLEN);
+	miso = readl(spi + MSPI_MISO_DLEN);
+	fifo = readl(spi + MSPI_W0);
 
-			id = ((raw & 0xff) << 16) | (raw & 0xff00) |
-			     ((raw >> 16) & 0xff);
-			break;
-		}
+	writel(MSPI_CTRL_WP_HIGH, spi + MSPI_CTRL);
+	flags = MSPI_USER_COMMAND | MSPI_USER_MISO;
+	if (dummy) {
+		flags |= MSPI_USER_DUMMY;
+		writel((user1 & ~MSPI_USER1_DUMMY_MASK) | (dummy - 1),
+		       spi + MSPI_USER1);
+	}
+	writel(flags, spi + MSPI_USER); /* no address or MOSI phase */
+	writel(MSPI_USER2_CMD_LEN(8) | NOR_RDID, spi + MSPI_USER2);
+	writel(0, spi + MSPI_MOSI_DLEN);
+	writel(23, spi + MSPI_MISO_DLEN);
+	writel(0, spi + MSPI_W0);
+	writel(MSPI_CMD_USR, spi + MSPI_CMD);
+	/* A stuck engine cannot be restored safely. SPL stops on failure. */
+	if (!mspi1_wait_user(spi))
+		return 0;
 
-	writel(fifo, spi + 0x58);
-	writel(miso, spi + 0x28);
-	writel(user2, spi + 0x20);
-	writel(user, spi + 0x18);
-	return id;
+	raw = readl(spi + MSPI_W0);
+	writel(fifo, spi + MSPI_W0);
+	writel(miso, spi + MSPI_MISO_DLEN);
+	writel(mosi, spi + MSPI_MOSI_DLEN);
+	writel(user2, spi + MSPI_USER2);
+	writel(user1, spi + MSPI_USER1);
+	writel(user, spi + MSPI_USER);
+	writel(ctrl, spi + MSPI_CTRL);
+
+	return ((raw & 0xff) << 16) | (raw & 0xff00) |
+	       ((raw >> 16) & 0xff);
 }

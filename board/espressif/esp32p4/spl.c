@@ -154,6 +154,20 @@ void spl_board_init(void)
 	u32 jedec_id;
 
 	p4_spl_puts("ESP32-P4 SPL active\n");
+	jedec_id = p4_spl_flash_jedec_id();
+	p4_spl_puts("spl: flash JEDEC ");
+	p4_spl_early_hex(jedec_id);
+	p4_spl_puts("\n");
+
+	/* Use the same conventional density range as the P4 Linux NOR driver. */
+	if (!(jedec_id >> 16) || (jedec_id >> 16) == 0xff ||
+	    !((jedec_id >> 8) & 0xff) || ((jedec_id >> 8) & 0xff) == 0xff ||
+	    (jedec_id & 0xff) < 0x14 || (jedec_id & 0xff) > 0x19) {
+		p4_spl_puts("spl: flash JEDEC unavailable or unsupported; boot stopped\n");
+		for (;;)
+			asm volatile("wfi");
+	}
+
 	p4_spl_cache_init();
 
 	if (p4_spl_psram_init()) {
@@ -163,11 +177,6 @@ void spl_board_init(void)
 	}
 
 	p4_spl_puts("spl: psram ready\n");
-
-	jedec_id = p4_spl_flash_jedec_id();
-	p4_spl_puts("spl: flash JEDEC ");
-	p4_spl_early_hex(jedec_id);
-	p4_spl_puts("\n");
 
 	if (p4_spl_flash_init(0x01000000)) {
 		p4_spl_puts("spl: flash map failed; boot stopped\n");
