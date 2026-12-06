@@ -79,15 +79,21 @@ static void wdt_start(void)
 }
 
 /*
- * Same mandatory low-address protection as the previous boot stage; only
- * entries whose policy is unambiguous in the rev1.3 memory map are used.
- * Never unlock a ROM-locked entry or widen the PSRAM window here.
+ * Preserve any ROM-owned PMP entry. Do not make the old SPL's four
+ * project-owned mappings immutable: Linux runs in trusted M-mode, and
+ * needs those entries for U-mode address-space switches. PMP defaults to
+ * deny for unmatched U-mode accesses; keep the independent PMA as before.
+ *
+ * ESP32-P4 TRM, Physical Memory Protection: L locks both pmpXcfg and the
+ * corresponding pmpaddr until reset. The addresses below describe NAPOT
+ * entries, not TOR bounds. Unexpected firmware permissions fail closed.
  */
 static int protect_regions(u32 chip_rev)
 {
-	u32 p0, p1, p2, p3;
-	const u32 want0 = 0x009d9b9b, want1 = 0x001d000f;
-	const u32 want2 = 0x1f000000, want3 = 0x9b000000;
+	u32 p0, p1, p2, p3, boot0 = 0, boot3 = 0;
+	u32 a0, a1, a2, a15;
+	const u32 rom_allow0 = 0x009d9b9b, want1 = 0x001d000f;
+	const u32 want2 = 0x1f000000, rom_allow3 = 0x9b000000;
 	/*
 	 * With a 256 KiB L2 cache, non-cache HP SRAM (covering both our
 	 * 0x4ff40000..0x4ff80000 bootloader and the revision's ROM data) is
@@ -103,27 +109,48 @@ static int protect_regions(u32 chip_rev)
 	 * ROM may leave these entries configured but never an unrelated PMP
 	 * owner. Unexpected permission words must not be silently erased.
 	 */
-	if ((p0 & ~want0) || (p1 & ~want1) || (p2 & ~want2) || (p3 & ~want3))
+	if ((p0 & ~rom_allow0) || (p1 & ~want1) ||
+	    (p2 & ~want2) || (p3 & ~rom_allow3))
 		return -1;
 
+	asm volatile("csrr %0, pmpaddr0; csrr %1, pmpaddr1; "
+		     "csrr %2, pmpaddr2; csrr %3, pmpaddr15"
+		     : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a15));
+	if (p0 & BIT(7)) {
+		if (a0 != 0x09ffffffu || (p0 & 0xffu) != (rom_allow0 & 0xffu))
+			return -1;
+		boot0 |= p0 & 0xffu;
+	}
+	if (p0 & BIT(15)) {
+		if (a1 != 0x0ffc3fffu || (p0 & 0xff00u) != (rom_allow0 & 0xff00u))
+			return -1;
+		boot0 |= p0 & 0xff00u;
+	}
+	if (p0 & BIT(23)) {
+		if (a2 != 0x13f03fffu || (p0 & 0xff0000u) != (rom_allow0 & 0xff0000u))
+			return -1;
+		boot0 |= p0 & 0xff0000u;
+	}
+	if (p3 & BIT(31)) {
+		if (a15 != 0x1401ffffu || p3 != rom_allow3)
+			return -1;
+		boot3 = p3;
+	}
+
 #define PMP_ADDR(csr, addr) asm volatile("csrw " #csr ", %0" :: "r"(addr))
-	PMP_ADDR(pmpaddr0, 0x09ffffffu); /* locked RW 0x20000000..0x30000000 */
-	PMP_ADDR(pmpaddr1, 0x0ffc3fffu); /* locked RW SRAM cache-controller aperture */
-	PMP_ADDR(pmpaddr2, 0x13f03fffu); /* locked RX boot ROM */
 	PMP_ADDR(pmpaddr3, sram_lo >> 2); /* lower limit of non-cache SRAM */
 	PMP_ADDR(pmpaddr4, sram_hi >> 2); /* TOR RWX non-cache HP SRAM */
 	PMP_ADDR(pmpaddr6, 0x107fffffu); /* RX flash mapping */
 	PMP_ADDR(pmpaddr11, 0x14042fffu); /* RWX LP SRAM */
-	PMP_ADDR(pmpaddr15, 0x1401ffffu); /* locked RW HP peripheral range */
 #undef PMP_ADDR
 	asm volatile("csrw pmpcfg0, %0; csrw pmpcfg1, %1; "
 		     "csrw pmpcfg2, %2; csrw pmpcfg3, %3; fence"
-		     :: "r"(want0), "r"(want1), "r"(want2), "r"(want3)
+		     :: "r"(boot0), "r"(want1), "r"(want2), "r"(boot3)
 		     : "memory");
 	asm volatile("csrr %0, pmpcfg0; csrr %1, pmpcfg1; "
 		     "csrr %2, pmpcfg2; csrr %3, pmpcfg3"
 		     : "=r"(p0), "=r"(p1), "=r"(p2), "=r"(p3));
-	return p0 != want0 || p1 != want1 || p2 != want2 || p3 != want3;
+	return p0 != boot0 || p1 != want1 || p2 != want2 || p3 != boot3;
 }
 
 /*
