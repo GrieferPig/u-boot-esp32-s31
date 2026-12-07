@@ -154,10 +154,15 @@ static int protect_regions(u32 chip_rev)
 }
 
 /*
- * Rev1.3 PMA excludes the SoC address gaps while leaving the contiguous
- * instruction/data window cacheable. CSR fields and address boundaries:
- * ESP32-P4 TRM CPU chapter, Physical Memory Attributes. Apply on the boot
- * hart only; CPU1 keeps the normal mask-ROM attributes and waiter PMP.
+ * PMA excludes the SoC address gaps while leaving the contiguous flash,
+ * PSRAM, ROM and HP SRAM windows cacheable, and keeps slots 2 and 8
+ * unlocked OFF (pma_cfgn.LOCK=0, ATTRIBUTE[27]=1, TYPE=0) so Linux can
+ * use them for PMAC gap / RO offload on 16-PMP parts without any nearby
+ * TOR dependency.
+ *
+ * TRM ch.2 High-Performance CPU §2.10.2.5 — pma_cfgn (A[31:30], LOCK[29],
+ * ATTRIBUTE[27:24], R[4]/W[3]/X[2], TYPE[0]) / pma_addrn. Apply on the boot
+ * hart only; CPU1 retains mask-ROM PMA attributes with slots 0..14 OFF.
  */
 static void memory_attributes(void)
 {
@@ -171,18 +176,18 @@ static void memory_attributes(void)
 	asm volatile("csrw " #areg ", %0; csrw " #cfgreg ", %1" \
 		     :: "r"(address), "r"(cfg) : "memory")
 	PMA(0xbc0, 0xbd0, 0x03ffffffu, napot);	/* address prefix gap */
-	PMA(0xbc1, 0xbd1, 0x0c000000u, off);
-	PMA(0xbc2, 0xbd2, 0x0c040000u, tor);
+	PMA(0xbc1, 0xbd1, 0x0c01ffffu, napot);	/* 0x30000000..0x30100000 gap */
+	PMA(0xbc2, 0xbd2, 0x00000000u, BIT(27)); /* spare unlocked OFF slot 2 */
 	PMA(0xbc3, 0xbd3, 0x0c040800u, off);
 	PMA(0xbc4, 0xbd4, 0x0ffc0000u, tor);
 	PMA(0xbc5, 0xbd5, 0x0ffc8000u, off);
 	PMA(0xbc6, 0xbd6, 0x10000000u, tor);	/* SPI flash lower bound */
 	PMA(0xbc7, 0xbd7, 0x117fffffu, napot);
-	PMA(0xbc8, 0xbd8, 0x13000000u, off);	/* post-PSRAM gap */
-	PMA(0xbc9, 0xbd9, 0x13f00000u, tor);
-	PMA(0xbca, 0xbda, 0x13f08000u, off);	/* post-ROM gap */
-	PMA(0xbcb, 0xbdb, 0x13fc0000u, tor);
-	PMA(0xbcc, 0xbdc, 0x13ff7fffu, napot);
+	PMA(0xbc8, 0xbd8, 0x00000000u, BIT(27)); /* spare unlocked OFF slot 8 */
+	PMA(0xbc9, 0xbd9, 0x13f03fffu, napot | rwx); /* ROM: 0x4fc00000..0x4fc20000 */
+	PMA(0xbca, 0xbda, 0x13fc0000u, off);	/* SRAM lower bound */
+	PMA(0xbcb, 0xbdb, 0x13ff0000u, tor | rwx); /* SRAM: 0x4ff00000..0x4ffc0000 */
+	PMA(0xbcc, 0xbdc, 0x137fffffu, napot);	/* guard: 0x4c000000..0x50000000 */
 	PMA(0xbcd, 0xbdd, 0x11ffffffu, napot | rwx);
 	PMA(0xbce, 0xbde, 0x23ff0000u, off);	/* end of uncached SRAM */
 	PMA(0xbcf, 0xbdf, 0x3fffffffu, tor);
