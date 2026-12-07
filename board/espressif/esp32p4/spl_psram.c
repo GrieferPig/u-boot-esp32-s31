@@ -297,6 +297,13 @@ static int mpll_init(const struct p4_psram_clock *clock, u32 rev)
 	setbits_le32(REG(HP_CLK + 0x14), BIT(31)); /* PSRAM sys clock */
 	clrsetbits_le32(REG(HP_CLK + 0x30), (3u << 12) | (0xffu << 16),
 			BIT(12) | BIT(14) | BIT(15)); /* MPLL, core /1 */
+	/*
+	 * TRM ch.12 Register 12.13 HP_SYS_CLKRST_PERI_CLK_CTRL00_REG (0x0030):
+	 * select SPLL (480 MHz) / 6 = 80 MHz for FLASH_CORE_CLK so ROM-selected
+	 * QIO div=1 XIP runs at true 80 MHz instead of 40 MHz XTAL.
+	 */
+	clrsetbits_le32(REG(HP_CLK + 0x30), 0xfffu,
+			(5u << 4) | BIT(3) | BIT(2) | 1u);
 	setbits_le32(REG(HP_CLK + 0xc0), PSRAM_RST);
 	clrbits_le32(REG(HP_CLK + 0xc0), PSRAM_RST);
 	return 0;
