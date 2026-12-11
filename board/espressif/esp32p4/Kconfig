@@ -16,6 +16,8 @@ config BOARD_SPECIFIC_OPTIONS
 	def_bool y
 	select GENERIC_RISCV
 	select SUPPORT_SPL
+	select BOARD_PRELOADED_RUNTIME
+	select HW_WATCHDOG
 
 config ESP32P4_SPL_PSRAM_AUTOSPEED
 	bool "Select ESP32-P4 PSRAM clock by chip revision"
@@ -36,22 +38,7 @@ config ESP32P4_SPL_FIT_PAYLOAD
 
 config ESP32P4_NOR_BOOTMETH
 	def_bool y
-	depends on ESP32P4_SRAM_ONLY && BOOTSTD
+	depends on BOOTSTD
 	select BOOTMETH_GLOBAL
-
-config ESP32P4_SPL_WDT_HANDOFF
-	bool "Preserve watchdog ownership passed from the native SPL"
-	depends on ESP32P4_SRAM_ONLY
-	help
-	  The paired SPL protects boot with the RTC watchdog until application
-	  handoff. Do not subsequently disable the always-on super watchdog
-	  or reset the timer-group watchdog registers from U-Boot proper.
-
-config ESP32P4_SRAM_ONLY
-	bool "Run U-Boot proper from internal SRAM"
-	select BOARD_PRELOADED_RUNTIME
-	help
-	  Load U-Boot proper into the middle 256 KiB of HP SRAM (0x4ff40000) so
-	  it does not depend on the PSRAM window the ROM leaves mapped.
 
 endif

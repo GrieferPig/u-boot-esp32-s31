@@ -265,6 +265,38 @@ static bool p4_flash_verify_pattern(const u32 *ref0, const u32 *ref1)
 	return true;
 }
 
+static bool p4_spl_flash_try_enter_qpi(void *s1, u32 s1_misc, u32 s1_fctrl)
+{
+	u32 jedec;
+
+	/* Probe JEDEC ID in slow 1-1-1 mode via SPI1. */
+	writel((s1_misc | BIT(1)) & ~(BIT(0) | BIT(10)), s1 + SPI_MISC_OFF);
+	writel(SPI_CTRL_Q_POL | SPI_CTRL_D_POL | SPI_CTRL_WP_REG, s1 + SPI_CTRL_OFF);
+	writel((7u << 16) | (3u << 8) | 7u, s1 + SPI_CLOCK_OFF);
+	writel(s1_fctrl & ~(SPI_FCTRL_ADDR_4B | SPI_FCTRL_FDIN_QUAD |
+			    SPI_FCTRL_FDOUT_QUAD | SPI_FCTRL_FADDR_QUAD),
+	       s1 + SPI_CACHE_FCTRL_OFF);
+	p4_spi1_cmd(0x9fu, SPI_USER_MISO, 0, 24u, 0);
+	jedec = readl(s1 + SPI_W0_OFF) & 0x00ffffffu;
+
+	/*
+	 * Attempt QPI (4-4-4) entry via 38h when supported; verify by
+	 * checking that 1-1-1 9Fh no longer returns jedec.
+	 */
+	p4_spi1_cmd(0x38u, 0, 0, 0, 0);
+	p4_spi1_cmd(0x9fu, SPI_USER_MISO, 0, 24u, 0);
+	if ((readl(s1 + SPI_W0_OFF) & 0x00ffffffu) == jedec)
+		return false;
+
+	/* Set 8 dummy clocks for up to 133 MHz via C0h (P[5:4]=10b -> 0x20). */
+	writel(SPI_CTRL_FCMD_QUAD | SPI_CTRL_Q_POL | SPI_CTRL_D_POL |
+	       SPI_CTRL_WP_REG, s1 + SPI_CTRL_OFF);
+	writel((s1_fctrl & ~SPI_FCTRL_ADDR_4B) | SPI_FCTRL_FDOUT_QUAD,
+	       s1 + SPI_CACHE_FCTRL_OFF);
+	p4_spi1_cmd(0xc0u, SPI_USER_MOSI, 8u, 0, 0x20u);
+	return true;
+}
+
 static void p4_spl_flash_enable_120m_qpi(void)
 {
 	void *s0 = (void *)P4_MSPI0_BASE;
@@ -272,7 +304,7 @@ static void p4_spl_flash_enable_120m_qpi(void)
 	u32 ref0[P4_CALI_WORDS], ref1[P4_CALI_WORDS];
 	u32 s0_ctrl, s0_clk, s0_user, s0_user1, s0_user2, s0_fctrl;
 	u32 s1_misc, s1_ctrl, s1_clk, s1_fctrl;
-	u32 jedec, pass_mask = 0;
+	u32 pass_mask = 0;
 	u32 best_len = 0, best_end = 0, cur_len = 0, best_id;
 	bool qpi_active = false;
 	u32 i;
@@ -298,31 +330,7 @@ static void p4_spl_flash_enable_120m_qpi(void)
 	s1_clk   = readl(s1 + SPI_CLOCK_OFF);
 	s1_fctrl = readl(s1 + SPI_CACHE_FCTRL_OFF);
 
-	/* 2. Probe JEDEC ID in slow 1-1-1 mode via SPI1. */
-	writel((s1_misc | BIT(1)) & ~(BIT(0) | BIT(10)), s1 + SPI_MISC_OFF);
-	writel(SPI_CTRL_Q_POL | SPI_CTRL_D_POL | SPI_CTRL_WP_REG, s1 + SPI_CTRL_OFF);
-	writel((7u << 16) | (3u << 8) | 7u, s1 + SPI_CLOCK_OFF);
-	writel(s1_fctrl & ~(SPI_FCTRL_ADDR_4B | SPI_FCTRL_FDIN_QUAD |
-			    SPI_FCTRL_FDOUT_QUAD | SPI_FCTRL_FADDR_QUAD),
-	       s1 + SPI_CACHE_FCTRL_OFF);
-	p4_spi1_cmd(0x9fu, SPI_USER_MISO, 0, 24u, 0);
-	jedec = readl(s1 + SPI_W0_OFF) & 0x00ffffffu;
-
-	/*
-	 * 3. Attempt QPI (4-4-4) entry via 38h when supported; verify by
-	 * checking that 1-1-1 9Fh no longer returns jedec.
-	 */
-	p4_spi1_cmd(0x38u, 0, 0, 0, 0);
-	p4_spi1_cmd(0x9fu, SPI_USER_MISO, 0, 24u, 0);
-	if ((readl(s1 + SPI_W0_OFF) & 0x00ffffffu) != jedec) {
-		qpi_active = true;
-		/* Set 8 dummy clocks for up to 133 MHz via C0h (P[5:4]=10b -> 0x20). */
-		writel(SPI_CTRL_FCMD_QUAD | SPI_CTRL_Q_POL | SPI_CTRL_D_POL |
-		       SPI_CTRL_WP_REG, s1 + SPI_CTRL_OFF);
-		writel((s1_fctrl & ~SPI_FCTRL_ADDR_4B) | SPI_FCTRL_FDOUT_QUAD,
-		       s1 + SPI_CACHE_FCTRL_OFF);
-		p4_spi1_cmd(0xc0u, SPI_USER_MOSI, 8u, 0, 0x20u);
-	}
+	qpi_active = p4_spl_flash_try_enter_qpi(s1, s1_misc, s1_fctrl);
 
 	/* Restore SPI1 misc/ctrl/fctrl; set FDUMMY_RIN per IDF. */
 	writel(s1_misc, s1 + SPI_MISC_OFF);

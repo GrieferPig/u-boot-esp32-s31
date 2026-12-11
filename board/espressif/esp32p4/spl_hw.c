@@ -10,6 +10,7 @@
 #include <linux/types.h>
 #include "spl_hw.h"
 #include <asm/arch-esp32p4/boot-layout.h>
+#include <asm/arch-esp32p4/rom.h>
 
 /* start.S puts the early malloc/GD below the fixed stack reservation. */
 static_assert(CONFIG_SPL_TEXT_BASE == P4_SPL_BASE, "P4 SPL link/ROM mismatch");
@@ -23,16 +24,16 @@ static_assert(CONFIG_CUSTOM_SYS_INIT_SP_ADDR < P4_LOW_SRAM_TOP,
 	      "P4 SPL stack would enter reserved ROM/AP SRAM");
 
 #define REG(a) ((void *)(uintptr_t)(a))
-#define EFUSE_BASE	0x5012d000u
-#define LP_WDT		0x50116000u
-#define TIMG0		0x500c2000u
-#define WDT_KEY		0x50d83aa1u
-#define RWDT_CFG	0x00
-#define RWDT_STAGE0	0x04
-#define RWDT_FEED	0x14
-#define RWDT_LOCK	0x18
-#define SWD_CFG		0x1c
-#define SWD_LOCK	0x20
+#define EFUSE_BASE	P4_EFUSE_BASE
+#define LP_WDT		P4_LP_WDT_BASE
+#define TIMG0		P4_TIMG0_BASE
+#define WDT_KEY		P4_WDT_WKEY
+#define RWDT_CFG	P4_RWDT_CFG_OFF
+#define RWDT_STAGE0	P4_RWDT_STAGE0_OFF
+#define RWDT_FEED	P4_RWDT_FEED_OFF
+#define RWDT_LOCK	P4_RWDT_LOCK_OFF
+#define SWD_CFG		P4_SWD_CFG_OFF
+#define SWD_LOCK	P4_SWD_LOCK_OFF
 #define RWDT_EN		BIT(31)
 #define RWDT_STAGE_MASK (7u << 28)
 #define RWDT_CHIP_RESET (4u << 28)
