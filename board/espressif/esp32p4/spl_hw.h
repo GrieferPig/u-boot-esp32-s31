@@ -4,6 +4,7 @@
 
 #include <linux/types.h>
 int p4_spl_hw_init(void);
+u32 p4_spl_chip_rev(void);
 void p4_spl_wdt_feed(void);
 void p4_spl_wdt_finish(void);
 void p4_spl_cache_init(void);

@@ -3,7 +3,7 @@
  * ESP32-P4 SPL: the mask ROM's second stage.
  *
  * Goal (mirrors the S31 port): first-stage SoC bring-up (watchdogs, PSRAM,
- * clock tree), then load U-Boot proper from NOR into PSRAM and jump to it, so
+ * clock tree), then load U-Boot proper from NOR into internal HP SRAM and jump to it, so
  * no ESP-IDF application is needed in the boot chain.
  *
  * The ROM loads this image into internal SRAM (SPL_TEXT_BASE) because it is
@@ -11,7 +11,6 @@
  */
 
 #include <spl.h>
-#include <stdio.h>
 #include <asm/io.h>
 #include <asm/sections.h>
 #include <linux/bitops.h>
@@ -67,17 +66,6 @@ u64 notrace timer_early_get_count(void)
 	return ((u64)hi << 32) | lo;
 }
 #endif
-
-/* ROM-armed watchdogs live in the LP/RTC block on the P4. */
-#define P4_LP_WDT_BASE		0x50116000
-#define P4_WDT_WKEY		0x50D83AA1
-#define P4_LP_WDT_WPROTECT	0x18
-#define P4_LP_WDT_CONFIG1		0x04
-#define P4_LP_WDT_FEED		0x14
-#define P4_LP_WDT_CONFIG0	0x00
-
-/* Timer-group watchdogs: WDT registers sit at 0x48/0x60/0x64 in each group. */
-#define P4_TIMG_BASE		0x500c2000
 
 /* HP UART0, used before the driver model exists. */
 #define P4_UART0_BASE		0x500ca000
@@ -143,6 +131,9 @@ void harts_early_init(void)
 			asm volatile("wfi");
 	}
 	p4_systimer_enable();
+	p4_spl_puts("P4SPL: chip rev ");
+	p4_spl_early_hex(p4_spl_chip_rev());
+	p4_spl_puts("\n");
 	p4_spl_puts("P4SPL: native hardware init returned\n");
 }
 

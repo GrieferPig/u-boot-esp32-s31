@@ -14,6 +14,7 @@
 #include "spl_hw.h"
 #include "spl_load.h"
 #include <asm/arch-esp32p4/boot-layout.h>
+#include <asm/arch-esp32p4/rom.h>
 
 static_assert(CONFIG_SPL_OF_LIBFDT_ASSUME_MASK == 0,
 	      "Untrusted FIT input requires full libfdt bounds checking");
@@ -24,8 +25,8 @@ static_assert(CONFIG_SPL_OF_LIBFDT_ASSUME_MASK == 0,
  */
 #include "psram-handoff.h"
 
-#define FIT_OFF   0x000f0000U
-#define HDR_LIMIT 0x00010000U
+#define FIT_OFF   0x0000e000U
+#define HDR_LIMIT 0x00001000U
 #define CHUNK     0x4000U
 struct fit_slot {
 	const char *node, *type, *os;
@@ -33,7 +34,7 @@ struct fit_slot {
 };
 
 static const struct fit_slot slots[] = {
-	{ "uboot", "standalone", "u-boot", 0x100000, P4_PROPER_BASE, P4_PROPER_SLOT },
+	{ "uboot", "standalone", "u-boot", 0x00f000, P4_PROPER_BASE, P4_PROPER_SLOT },
 	{ "linux", "kernel", "linux", P4_FIT_IMAGE_OFF, P4_FIT_IMAGE, P4_FIT_IMAGE_FLASH_LIMIT },
 	{ "dtb", "flat_dt", "linux", P4_FIT_DTB_OFF, P4_FIT_DTB, P4_FIT_DTB_LIMIT },
 };
@@ -165,8 +166,8 @@ int p4_spl_load_fit(void)
 	memcpy(rec->dtb_hash, p[2].hash, SHA256_SUM_LEN);
 	asm volatile("fence rw,w" ::: "memory");
 	WRITE_ONCE(rec->magic, P4_FIT_MAGIC_XIP);
-	((int (*)(u32, u32, u32))0x4fc003f4)(0x10, slots[0].dst, p[0].len);
-	((int (*)(u32, u32, u32))0x4fc003f4)(0x20, slots[0].dst, p[0].len);
+	p4_rom_cache_writeback_addr(P4_CACHE_L1_DATA, slots[0].dst, p[0].len);
+	p4_rom_cache_writeback_addr(P4_CACHE_L2, slots[0].dst, p[0].len);
 	asm volatile("fence rw,rw; fence.i" ::: "memory");
 	return 0;
 invalid:

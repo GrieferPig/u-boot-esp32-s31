@@ -15,9 +15,9 @@
 /*
  * SPL reads U-Boot proper from the flash XIP window that it maps before
  * loading. TRM ch.9 System and Memory describes the MSPI NOR mapping.
- * The P4 FIT places U-Boot proper at raw NOR offset 0x100000.
+ * The P4 FIT places U-Boot proper at raw NOR offset 0x00f000 (after 4 KiB FIT header at 0x00e000).
  */
-#define CFG_SYS_UBOOT_BASE	0x40100000
+#define CFG_SYS_UBOOT_BASE	0x4000f000
 
 /*
  * booti allocates below board_get_usable_ram_top() by default, which is where
