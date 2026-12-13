@@ -21,12 +21,7 @@
 #include <linux/compiler.h>
 #include <serial.h>
 #include <linux/err.h>
-#if defined(CONFIG_TARGET_ESP32P4)
-#include <asm/arch-esp32p4/rom-watchdog.h>
-#include <asm/arch-esp32p4/soc/uart_reg.h>
-#else
-#include <asm/arch-esp32s31/soc/uart_reg.h>
-#endif
+#include <asm/esp32_uart_reg.h>
 DECLARE_GLOBAL_DATA_PTR;
 
 /**
@@ -184,9 +179,7 @@ static int esp_serial_pending(struct udevice *dev, bool input)
 	struct esp_uart_plat *plat = dev_get_plat(dev);
 	struct uart_esp *regs = plat->regs;
 
-#ifdef CONFIG_TARGET_ESP32P4
-	hw_watchdog_reset();
-#endif
+	schedule();
 
 	if (input)
 		return (readl(&regs->status) & UART_RXFIFO_CNT_M);
