@@ -67,7 +67,8 @@ void spl_board_init(void)
 	 * OpenSBI and Linux retain this map; no aliases or out-of-chip pages.
 	 */
 	s31_spl_cache_mmu_init();
-	if (s31_spl_flash_map(0x40000000, 0x0, 0x1000000)) {
+	if (s31_spl_flash_map(0x40000000, 0x0, 0x1000000) ||
+	    s31_spl_flash_map(0x41000000, 0x3b0000, 0x650000)) {
 		puts("spl: flash mapping failed; boot stopped\n");
 		for (;;)
 			asm volatile("wfi");

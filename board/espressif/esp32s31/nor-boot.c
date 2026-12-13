@@ -21,7 +21,7 @@
  * the cached flash window starts at 0x40000000. The Linux image and DTB
  * offsets below come from the S31 integration repository's flash layout.
  */
-#define S31_LINUX_NOR_ADDR	0x40400000UL
+#define S31_LINUX_NOR_ADDR	0x41000000UL
 #define S31_LINUX_DTB_ADDR	0x4005e000UL
 #define S31_LINUX_DTB_SIZE	SZ_64K
 
