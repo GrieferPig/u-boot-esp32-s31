@@ -155,6 +155,30 @@ static const struct p4_mspi_timing_param p4_flash_120m_table[] = {
 	{ 2, 0, 3 }, { 0, 0, 2 }, { 2, 2, 4 }, { 2, 1, 4 },
 };
 
+static void p4_flash_inv_range(u32 start, u32 bytes)
+{
+	u32 end = ALIGN(start + bytes, P4_L2_LINE_BYTES);
+	u32 maps[2] = { P4_SYNC_L1D, P4_SYNC_L2 };
+	u32 m, i;
+
+	start = ALIGN_DOWN(start, P4_L2_LINE_BYTES);
+	asm volatile("fence iorw,iorw" ::: "memory");
+	for (m = 0; m < 2; m++) {
+		for (i = 0; i < 1000000u; i++)
+			if (!(readl((void *)P4_SYNC_CTRL) & P4_SYNC_BUSY))
+				break;
+		writel(start, (void *)P4_SYNC_VADDR);
+		writel(end - start, (void *)P4_SYNC_BYTES);
+		writel(maps[m], (void *)P4_SYNC_MAP);
+		writel(P4_SYNC_INVALIDATE, (void *)P4_SYNC_CTRL);
+		for (i = 0; i < 1000000u; i++)
+			if ((readl((void *)P4_SYNC_CTRL) &
+			     (P4_SYNC_BUSY | P4_SYNC_DONE)) == P4_SYNC_DONE)
+				break;
+	}
+	asm volatile("fence iorw,iorw" ::: "memory");
+}
+
 static void p4_spi1_wait(void)
 {
 	u32 guard = 1000000u;
@@ -229,11 +253,11 @@ static bool p4_flash_verify_pattern(const u32 *ref0, const u32 *ref1)
 	u32 rep, i;
 
 	for (rep = 0; rep < 4u; rep++) {
-		p4_cache_discard_data(P4_CALI_ADDR0, P4_CALI_WORDS * 4u);
+		p4_flash_inv_range(P4_CALI_ADDR0, P4_CALI_WORDS * 4u);
 		for (i = 0; i < P4_CALI_WORDS; i++)
 			if (p0[i] != ref0[i])
 				return false;
-		p4_cache_discard_data(P4_CALI_ADDR1, P4_CALI_WORDS * 4u);
+		p4_flash_inv_range(P4_CALI_ADDR1, P4_CALI_WORDS * 4u);
 		for (i = 0; i < P4_CALI_WORDS; i++)
 			if (p1[i] != ref1[i])
 				return false;
@@ -286,8 +310,8 @@ static void p4_spl_flash_enable_120m_qpi(void)
 	u32 i;
 
 	/* 1. Capture known-good 80 MHz QIO reference data before switching. */
-	p4_cache_discard_data(P4_CALI_ADDR0, P4_CALI_WORDS * 4u);
-	p4_cache_discard_data(P4_CALI_ADDR1, P4_CALI_WORDS * 4u);
+	p4_flash_inv_range(P4_CALI_ADDR0, P4_CALI_WORDS * 4u);
+	p4_flash_inv_range(P4_CALI_ADDR1, P4_CALI_WORDS * 4u);
 	for (i = 0; i < P4_CALI_WORDS; i++) {
 		ref0[i] = readl((void *)(P4_CALI_ADDR0 + i * 4u));
 		ref1[i] = readl((void *)(P4_CALI_ADDR1 + i * 4u));
