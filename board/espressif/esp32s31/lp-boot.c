@@ -86,7 +86,7 @@ static int s31_lp_read_elf(void **image, size_t *len)
 	int ret;
 
 	ret = uclass_get_device_by_ofnode(UCLASS_NVMXIP,
-					ofnode_path("/rootfs@40a00000"), &nvm);
+					ofnode_path("/rootfs@40960000"), &nvm);
 	if (ret)
 		return ret;
 	ret = blk_get_from_parent(nvm, &blk);
