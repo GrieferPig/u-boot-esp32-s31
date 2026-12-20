@@ -111,6 +111,19 @@ static void psram_mpll_init(void)
 	u8 ref_div = 1;
 	u8 fb_div;
 
+	/* Enable MODEM analog I2C master clock before MPLL calibration,
+	 * matching IDF bootloader_hardware_init() and rtc_clk_mpll_configure().
+	 */
+	setbits_le32((void *)(DR_REG_HP_SYS_CLKRST_BASE + 0x40), BIT(0));
+	setbits_le32((void *)(0x2010F000U + 0x18), BIT(2));
+	setbits_le32((void *)(0x2010F000U + 0x1C), BIT(2));
+	setbits_le32((void *)(0x20109C00U + 0x04), BIT(12));
+
+	/* Cycle MPLL power cleanly so calibration restarts even after WDT reset. */
+	writel(BIT(3) | BIT(7) | BIT(11), (void *)PMU_IMM_HP_CK_POWER_1_REG);
+	for (volatile int d = 0; d < 2000; d++)
+		;
+
 	/* Power-up sequence. Also brings up CPLL, since nothing earlier
 	 * in this boot flow sets those bits; without them the PMU FSM
 	 * leaves MPLL inert.
@@ -130,14 +143,29 @@ static void psram_mpll_init(void)
 	 */
 	fb_div = PSRAM_MPLL_FREQ_MHZ * (ref_div + 1) / XTAL_FREQ_MHZ - 1;
 
+	/* Start calibration at 400 MHz (IDF AP_OCT_PSRAM_MPLL_DEFAULT_FREQ_MHZ)
+	 * first: on rev v0.0 silicon, writing the default fb_div=24 directly
+	 * after reset leaves MSPI_CAL_END stuck low, whereas locking at 400 MHz
+	 * (fb_div=19) completes immediately and stepping up to 500 MHz stays locked.
+	 */
+	setbits_le32((void *)HP_SYS_CLKRST_ANA_PLL_CTRL0_REG,
+		     HP_SYS_CLKRST_REG_MSPI_CAL_STOP);
 	clrbits_le32((void *)HP_SYS_CLKRST_ANA_PLL_CTRL0_REG,
 		     HP_SYS_CLKRST_REG_MSPI_CAL_STOP);
 	clrsetbits_le32((void *)LP_AONCLKRST_MSPI_DIV_REG,
 			LP_AONCLKRST_MSPI_FB_DIV_M,
-			(u32)fb_div << LP_AONCLKRST_MSPI_FB_DIV_S);
+			19U << LP_AONCLKRST_MSPI_FB_DIV_S);
 	while (!(readl((void *)HP_SYS_CLKRST_ANA_PLL_CTRL0_REG) &
 		 HP_SYS_CLKRST_REG_MSPI_CAL_END))
 		;
+	clrsetbits_le32((void *)LP_AONCLKRST_MSPI_DIV_REG,
+			LP_AONCLKRST_MSPI_FB_DIV_M,
+			(u32)fb_div << LP_AONCLKRST_MSPI_FB_DIV_S);
+	for (u32 i = 0; i < 100000U; i++) {
+		if (readl((void *)HP_SYS_CLKRST_ANA_PLL_CTRL0_REG) &
+		    HP_SYS_CLKRST_REG_MSPI_CAL_END)
+			break;
+	}
 	setbits_le32((void *)HP_SYS_CLKRST_ANA_PLL_CTRL0_REG,
 		     HP_SYS_CLKRST_REG_MSPI_CAL_STOP);
 }
