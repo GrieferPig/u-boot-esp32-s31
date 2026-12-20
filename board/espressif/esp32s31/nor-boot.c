@@ -6,6 +6,7 @@
 #include <linux/bitops.h>
 #include <bootdev.h>
 #include <bootflow.h>
+#include <bootm.h>
 #include <bootmeth.h>
 #include <command.h>
 #include <dm.h>
@@ -58,11 +59,12 @@ static int s31_nor_read_bootflow(struct udevice *dev, struct bootflow *bflow)
 
 int esp32s31_lp_boot(void);
 
+int do_bootm_linux(int flag, struct bootm_info *bmi);
+
 static int s31_nor_boot(struct udevice *dev, struct bootflow *bflow)
 {
-	char image[2 * sizeof(ulong) + 1];
-	char fdt[2 * sizeof(ulong) + 1];
-	char *const argv[] = { "booti", image, "-", fdt, NULL };
+	struct bootm_headers images = { 0 };
+	struct bootm_info bmi;
 	int ret;
 
 	ret = esp32s31_lp_boot();
@@ -71,10 +73,17 @@ static int s31_nor_boot(struct udevice *dev, struct bootflow *bflow)
 		return ret;
 	}
 
-	snprintf(image, sizeof(image), "%lx", S31_LINUX_NOR_ADDR);
-	snprintf(fdt, sizeof(fdt), "%lx", S31_LINUX_DTB_ADDR);
+	/*
+	 * Pass the Flash XIP DTB address directly to Linux without relocating
+	 * or rewriting it in PSRAM, saving ~44 KiB of PSRAM.
+	 */
+	images.ep = S31_LINUX_NOR_ADDR;
+	images.ft_addr = (char *)S31_LINUX_DTB_ADDR;
+	images.ft_len = fdt_totalsize(images.ft_addr);
+	bootm_init(&bmi);
+	bmi.images = &images;
 
-	return do_booti(NULL, 0, ARRAY_SIZE(argv) - 1, argv) ? -EIO : 0;
+	return do_bootm_linux(BOOTM_STATE_OS_GO, &bmi) ? -EIO : 0;
 }
 
 static int s31_nor_bind(struct udevice *dev)
