@@ -286,6 +286,26 @@ int esp32s31_lp_boot(void)
 	if (booted)
 		return 0;
 
+	/*
+	 * A warm reboot through the S31 ROM software reset leaves the LP
+	 * domain running: LP_SYS_STORE0 still reads LP_STAGE_RUNNING here.
+	 * Reuse that image.  Reloading is only valid from the stopped
+	 * cold-boot state: LP_CPU_CTRL comes back with the reset bit clear,
+	 * so the core restarts from LP_SYS_BOOT_ADDR as soon as it is written
+	 * and the SRAM copy then overwrites the executing firmware.
+	 *
+	 * TRM ch.2 Low-Power CPU, 2.10.2: the LP CPU is started by the PMU
+	 * wake-up flow, which starts the clock and releases reset only after
+	 * the wake-up request.  TRM ch.8 Watchdog Timers separates HP CPU/core
+	 * resets from a system reset, which includes the LP system.
+	 */
+	if (readl(LP_SYS_STORE0) == LP_STAGE_RUNNING) {
+		printf("ESP32-S31 LP core already running (entry 0x%08x)\n",
+		       readl(LP_SYS_BOOT_ADDR));
+		booted = true;
+		return 0;
+	}
+
 	ret = s31_lp_read_elf(&image, &len);
 	if (ret)
 		return ret;
