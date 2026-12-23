@@ -279,12 +279,19 @@ int esp32s31_lp_boot(void)
 	static bool booted;
 	void *image;
 	size_t len;
-	u32 entry;
+	u32 entry, stage;
 	int ret;
 
 	/* A failed booti may return to the prompt with LP already running. */
 	if (booted)
 		return 0;
+
+	stage = readl(LP_SYS_STORE0);
+	printf("ESP32-S31 LP entry stage 0x%08x\n", stage);
+	if (stage == LP_STAGE_RUNNING) {
+		booted = true;
+		return 0;
+	}
 
 	ret = s31_lp_read_elf(&image, &len);
 	if (ret)
