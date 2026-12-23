@@ -16,10 +16,17 @@
 
 	aliases {
 		serial0 = &uart0;
+		usbserial0 = &usb_serial_jtag;
 	};
 
 	chosen {
+#ifdef CONFIG_ESP_USB_SERIAL_JTAG_CONSOLE
+		stdout-path = "usbserial0:115200n8";
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+#else
 		stdout-path = "serial0:115200n8";
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+#endif
 	};
 
 	cpus {
@@ -58,6 +65,13 @@
 		#size-cells = <1>;
 		compatible = "simple-bus";
 		ranges;
+
+		usb_serial_jtag: serial@500d2000 {
+			bootph-all;
+			compatible = "espressif,esp32p4-usb-serial-jtag";
+			reg = <0x500d2000 0x1000>;
+			status = "okay";
+		};
 
 		uart0: serial@500ca000 {
 			bootph-all;

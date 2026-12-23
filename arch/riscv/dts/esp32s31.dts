@@ -12,11 +12,17 @@
 
 	aliases {
 		serial0 = &uart0;
+		usbserial0 = &usb_serial_jtag;
 	};
 
 	chosen {
-		bootargs = "earlycon=sbi console=ttyESP0";
+#ifdef CONFIG_ESP_USB_SERIAL_JTAG_CONSOLE
+		stdout-path = "usbserial0:115200n8";
+		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi";
+#else
 		stdout-path = "serial0:115200n8";
+		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi";
+#endif
 
 		opensbi-config {
 			compatible = "opensbi,config";
@@ -73,6 +79,13 @@
 			reg = <0x10800000 0x2000>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+		};
+
+		usb_serial_jtag: serial@20391000 {
+			bootph-all;
+			compatible = "espressif,esp32s31-usb-serial-jtag";
+			reg = <0x20391000 0x1000>;
+			status = "okay";
 		};
 
 		uart0: serial@2038A000 {

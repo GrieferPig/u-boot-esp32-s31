@@ -74,6 +74,27 @@ u64 notrace timer_early_get_count(void)
 
 void p4_spl_putc(const char c)
 {
+#ifdef CONFIG_ESP_USB_SERIAL_JTAG_CONSOLE
+	/*
+	 * P4 USB Serial/JTAG is enumerated by the ROM.  Output is best effort:
+	 * when no host SOF is present, drop bytes instead of stalling SPL.
+	 */
+	u32 base = 0x500d2000U;
+	int guard = 4000;
+
+	while (guard-- > 0) {
+		u32 conf = readl((void *)(uintptr_t)(base + 0x04));
+
+		if (conf & BIT(1))
+			break;
+		if (!(readl((void *)(uintptr_t)(base + 0x08)) & BIT(1)))
+			return;
+	}
+	if (guard < 0)
+		return;
+	writel((u32)(unsigned char)c, (void *)(uintptr_t)base);
+	writel(BIT(0), (void *)(uintptr_t)(base + 0x04));
+#else
 	void *uart = (void *)P4_UART0_BASE;
 	int guard = 100000;
 
@@ -84,6 +105,7 @@ void p4_spl_putc(const char c)
 			break;
 	}
 	writel((u32)(unsigned char)c, uart);
+#endif
 }
 
 void p4_spl_puts(const char *s)

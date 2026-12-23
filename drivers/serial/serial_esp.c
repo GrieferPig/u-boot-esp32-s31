@@ -18,6 +18,7 @@
 #include <watchdog.h>
 #include <asm/global_data.h>
 #include <asm/io.h>
+#include <linux/bitops.h>
 #include <linux/compiler.h>
 #include <serial.h>
 #include <linux/err.h>
@@ -49,7 +50,47 @@ struct esp_uart_plat {
 	unsigned long clock;
 	unsigned long base;
 	struct uart_esp *regs;
+	bool usb_jtag;
+	bool usb_jtag_s31;
 };
+
+/*
+ * ESP USB Serial/JTAG endpoint registers (S31 TRM USB Serial/JTAG and the
+ * matching P4 controller).  The peripheral is powered and enumerated by the
+ * boot ROM; a polled driver only needs to move bytes through OUT/IN EP1.
+ */
+#define USB_JTAG_EP1_REG		0x00
+#define USB_JTAG_EP1_CONF_REG		0x04
+#define USB_JTAG_WR_DONE		BIT(0)
+#define USB_JTAG_IN_EP_DATA_FREE	BIT(1)
+#define USB_JTAG_OUT_EP_DATA_AVAIL	BIT(2)
+#define USB_JTAG_INT_RAW_REG		0x08
+#define USB_JTAG_SOF_INT_RAW		BIT(1)
+#define USB_JTAG_S31_SRAM_CLK		0x48
+#define USB_JTAG_S31_SRAM_CLK_EN	BIT(1)
+
+static int _usb_jtag_putc(struct esp_uart_plat *plat, const unsigned char c)
+{
+	u32 guard = 4000;
+
+	/*
+	 * No host SOF means the USB cable is unplugged or the port is not
+	 * enumerated.  Console output is best effort at this stage: drop it
+	 * instead of stalling the boot firmware on an idle endpoint.
+	 */
+	while (!(readl((void *)(plat->base + USB_JTAG_EP1_CONF_REG)) &
+		 USB_JTAG_IN_EP_DATA_FREE)) {
+		if (!(readl((void *)(plat->base + USB_JTAG_INT_RAW_REG)) &
+		      USB_JTAG_SOF_INT_RAW))
+			return 0;
+		if (!guard--)
+			return 0;
+	}
+	writel(c, (void *)(plat->base + USB_JTAG_EP1_REG));
+	writel(USB_JTAG_WR_DONE,
+	       (void *)(plat->base + USB_JTAG_EP1_CONF_REG));
+	return 0;
+}
 
 /* Set up the baud rate in gd struct */
 static void _esp_serial_setbrg(struct uart_esp *regs,
@@ -133,7 +174,8 @@ static int esp_serial_setbrg(struct udevice *dev, int baudrate)
 		}
 	}
 	plat->clock = clock;
-	_esp_serial_setbrg(plat->regs, plat->clock, baudrate);
+	if (!plat->usb_jtag)
+		_esp_serial_setbrg(plat->regs, plat->clock, baudrate);
 
 	return 0;
 }
@@ -146,9 +188,27 @@ static int esp_serial_probe(struct udevice *dev)
 	if (gd->flags & GD_FLG_RELOC)
 		return 0;
 
+	if (plat->usb_jtag) {
+		/* S31 gates the peripheral USB SRAM clock in the controller. */
+		if (plat->usb_jtag_s31)
+			writel(readl((void *)(plat->base + USB_JTAG_S31_SRAM_CLK)) |
+			       USB_JTAG_S31_SRAM_CLK_EN,
+			       (void *)(plat->base + USB_JTAG_S31_SRAM_CLK));
+		return 0;
+	}
+
 	_esp_serial_init(plat->regs);
 
 	return 0;
+}
+
+static int _usb_jtag_getc(struct esp_uart_plat *plat)
+{
+	if (!(readl((void *)(plat->base + USB_JTAG_EP1_CONF_REG)) &
+	      USB_JTAG_OUT_EP_DATA_AVAIL))
+		return -EAGAIN;
+
+	return readl((void *)(plat->base + USB_JTAG_EP1_REG)) & 0xff;
 }
 
 static int esp_serial_getc(struct udevice *dev)
@@ -157,7 +217,8 @@ static int esp_serial_getc(struct udevice *dev)
 	struct esp_uart_plat *plat = dev_get_plat(dev);
 	struct uart_esp *regs = plat->regs;
 
-	while ((c = _esp_serial_getc(regs)) == -EAGAIN)
+	while ((c = plat->usb_jtag ? _usb_jtag_getc(plat) :
+		_esp_serial_getc(regs)) == -EAGAIN)
 		;
 
 	return c;
@@ -167,6 +228,9 @@ static int esp_serial_putc(struct udevice *dev, const char ch)
 {
 	int rc;
 	struct esp_uart_plat *plat = dev_get_plat(dev);
+
+	if (plat->usb_jtag)
+		return _usb_jtag_putc(plat, (unsigned char)ch);
 
 	while ((rc = _esp_serial_putc(plat->regs, ch)) == -EAGAIN)
 		;
@@ -180,6 +244,13 @@ static int esp_serial_pending(struct udevice *dev, bool input)
 	struct uart_esp *regs = plat->regs;
 
 	schedule();
+
+	if (plat->usb_jtag) {
+		u32 conf = readl((void *)(plat->base + USB_JTAG_EP1_CONF_REG));
+		if (input)
+			return !!(conf & USB_JTAG_OUT_EP_DATA_AVAIL);
+		return !(conf & USB_JTAG_IN_EP_DATA_FREE);
+	}
 
 	if (input)
 		return (readl(&regs->status) & UART_RXFIFO_CNT_M);
@@ -198,6 +269,12 @@ static int esp_serial_of_to_plat(struct udevice *dev)
 	if (IS_ERR(plat->regs))
 		return PTR_ERR(plat->regs);
 
+	plat->usb_jtag = device_is_compatible(dev,
+		"espressif,esp32s31-usb-serial-jtag") ||
+		device_is_compatible(dev, "espressif,esp32p4-usb-serial-jtag");
+	plat->usb_jtag_s31 = device_is_compatible(dev,
+		"espressif,esp32s31-usb-serial-jtag");
+
 	return 0;
 }
 
@@ -210,6 +287,8 @@ static const struct dm_serial_ops esp_serial_ops = {
 
 static const struct udevice_id esp_serial_ids[] = {
 	{ .compatible = "esp,uart0" },
+	{ .compatible = "espressif,esp32s31-usb-serial-jtag" },
+	{ .compatible = "espressif,esp32p4-usb-serial-jtag" },
 	{ }
 };
 

@@ -16,6 +16,14 @@ config TARGET_ESP32P4
 
 endchoice
 
+config ESP_USB_SERIAL_JTAG_CONSOLE
+	bool "Route boot firmware console to USB Serial/JTAG"
+	depends on ARCH_ESPRESSIF
+	help
+	  Select the polled USB Serial/JTAG controller as the SPL, OpenSBI and
+	  U-Boot console.  Use this for boards with no UART-to-USB bridge;
+	  boards with a bridge keep UART0 as the boot console instead.
+
 if TARGET_ESP32S31
 source "board/espressif/esp32s31/Kconfig"
 endif
